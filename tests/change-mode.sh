@@ -4,6 +4,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export XDG_STATE_HOME=$scratch/state XDG_DATA_HOME=$scratch/data
 source "${BASH_SOURCE[0]%/*}/../lib/desktop.sh"
+source "${BASH_SOURCE[0]%/*}/../lib/walker.sh"
 id=org.example.Policy.desktop
 record=$desktop_root/$id
 mkdir -p "$record" "$desktop_data/applications"

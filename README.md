@@ -1,6 +1,6 @@
 # Walker VPN
 
-A Bash menu for PIA WireGuard on NixOS. It opens in Walker's dmenu mode from a Waybar button. Systemd manages the host tunnel, recovery timer and app network namespaces. It works with IWD and either openresolv or systemd-resolved.
+A PIA WireGuard service for NixOS with a versioned CLI for desktop frontends. Systemd manages the host tunnel, kill switch, recovery and app network namespaces. The bundled Walker menu and Waybar status widget are optional. The KDE WireGuard Applet can use the same backend. The service works with IWD and either openresolv or systemd-resolved.
 
 ## Install
 
@@ -9,11 +9,13 @@ A Bash menu for PIA WireGuard on NixOS. It opens in Walker's dmenu mode from a W
 3. Rebuild NixOS and reload Waybar. Walker must already be available in your graphical session. Flatpak support uses the desktop's existing Flatpak installation.
 4. Click the VPN button and choose **Set up VPN → Private Internet Access (PIA)**. Enter your PIA VPN username and password in Walker. Choose a location or **Optimal**.
 
+For a Plasma-only setup, set `services.walker-vpn.walkerFrontend.enable = false` and install the Walker VPN API version of the [KDE WireGuard Applet](https://github.com/minkytown/KDE-Wireguard-applet). Both frontends can also run in the same account and share any existing login and routing settings.
+
 Systemd encrypts the login with the machine's credential key and saves it under `/var/lib/walker-vpn`, owned by root. The encryption key and generated WireGuard profiles stay on the machine. Use **Change VPN login…** or **Forget VPN login…** under **VPN settings…** to manage the saved login. PIA is the only provider listed. Its login, catalog and WireGuard registration are implemented in `lib/pia.sh` for future provider work.
 
 ## VPN and kill switch
 
-**Connect to VPN…** or **Change VPN location…** searches the PIA locations. **Optimal** ranks reachable locations by TLS connection time. A successful connection arms the system kill switch by default. An explicit **Turn off kill switch** keeps automatic arming off for the rest of the boot. You can turn it back on from the menu.
+**Connect to VPN…** or **Change VPN location…** searches the PIA locations. **Optimal** ranks reachable locations by TLS connection time. A connection attempt arms the system kill switch by default and leaves it armed if the connection fails. An explicit **Turn off kill switch** keeps automatic arming off for the rest of the boot. You can turn it back on from the menu.
 
 **Disconnect and restore regular internet** stops recovery, tears down the host tunnel and opens the kill switch. A dropped tunnel keeps the armed policy in place and triggers recovery through the timer. If a location stays unavailable, select a different one. The kill switch and the active tunnel reset on reboot. The saved login remains available.
 
@@ -45,22 +47,43 @@ Use `walker-vpn restore --all` before uninstalling to restore your desktop launc
 
 The NixOS login environment, Fish, and UWSM add Walker VPN's managed commands to their command search paths. After you save a policy, normal desktop launches, named native commands, and plain `flatpak run APP_ID` launches follow it. Existing Hyprland autostart commands use the same paths. For a package without a desktop entry, choose **Installed system commands** from the routing menu. Command routing applies to the executable name recorded by Walker.
 
-## Check status
+## Diagnose failures
 
 ```fish
+walker-vpn logs
+walker-vpn logs latest
+walker-vpn logs INCIDENT_ID
 walker-vpn status
-systemctl status walker-vpn.socket walker-vpn-maintain.timer
-journalctl -u 'walker-vpn@*.service' -u walker-vpn-maintain.service -n 80
 ```
 
-The [KDE WireGuard applet](https://github.com/minkytown/KDE-Wireguard-applet) provided the feature baseline. The public PIA CA is sourced from [PIA's manual connection scripts](https://github.com/pia-foss/manual-connections).
+`walker-vpn logs` prints one compact JSON report, newest incident first. Each incident groups its client (`cli`) and service (`svc`) steps by ID, includes exit statuses other than 1, and reports relevant policy, host state, generation, supervisor outcome and error details when available. Pass `latest` to get one incident or paste the ID shown in a notification. `walker-vpn logs --raw` and the versioned `logs` API provide individual events. `backendAvailable` indicates whether the service supplied its events. Service events persist across reboots. Each side retains two approximately 128 KiB log files and returns its latest 100 events.
+
+The logs omit credentials, tokens, WireGuard keys, request bodies, app arguments, environment values and raw app output. Service events may include the systemd invocation ID. Administrators can use it to find lower-level command output with `journalctl _SYSTEMD_INVOCATION_ID=ID`.
+
+The generic network-policy launch notification and the notification for a missing exit result include an incident ID. Search the system journal for `Walker VPN app launch job ID` to locate the original launch request, including when systemd stopped it before it wrote an exit result.
+
+During a NixOS switch, existing routed apps keep their supervisors and network namespaces. New requests use the current backend. Close a routed app to retire its old supervisor after a Walker VPN security update. Keep `networking.nftables.flushRuleset` disabled when using the NixOS nftables service so its reload preserves the VPN firewall tables.
+
+## Frontend API
+
+Call `walker-vpn api 1 <command>` as the configured desktop user. The client handles the socket protocol and the unprivileged desktop launcher policies. Both frontends use the same saved settings. The CLI prints one JSON object to stdout and returns zero on success. On failure it returns nonzero and includes a stable error code, a message and an incident ID when available.
+
+| Command | Successful `data` |
+| --- | --- |
+| `version` | API version number |
+| `status` | `connection` (`disconnected`, `connecting`, `connected`, `reconnecting`), `kill` (`on`, `off`, `degraded`), `region`, and Boolean `login` |
+| `locations`, `refresh` | Array of locations with `id`, `name` and `country` |
+| `connect REGION`, `disconnect` | Status. Use `optimal` to select the fastest reachable location. |
+| `kill-on`, `kill-off`, `kill-preview` | Status |
+| `login`, `forget` | Status. For login, pipe one newline-terminated JSON object containing `username` and `password` to stdin. |
+| `app-list` | Array of desktop launchers with `id`, `name`, `icon`, `mode` and `region` |
+| `app-set ID MODE [REGION]` | The requested app ID, mode (`default`, `vpn` or `direct`) and region. VPN routes default to `host`. Close a running app before changing its route through the CLI. |
+| `logs` | `backendAvailable` and `events` |
+
+Successful responses have the shape `{"ok":true,"data":…}`. Errors have the shape `{"ok":false,"error":{"code":…,"message":…,"id":…}}`. Pass credential values through stdin so they stay out of the process argument list.
 
 ## Security scope
 
 The desktop account owns the control socket, launcher overrides, and saved routing choices. These policies protect ordinary launches against accidental use of the wrong network. Software with the same account's access to the control socket or configuration can change those choices. Network namespaces govern direct socket traffic. A host service contacted through local IPC can make its own connections under its own policy.
 
 The [security model](SECURITY.md) describes the routing guarantees and trust boundaries.
-
-A failed connection attempt leaves automatically armed protection on, including
-when provider registration fails. Explicit kill-off is respected. Use Disconnect
-or turn off the kill switch to deliberately restore ordinary internet.

@@ -10,7 +10,7 @@ Walker VPN protects direct IP traffic from apps started through a managed launch
 - The desktop link socket is owned by the user and accepts HTTP and HTTPS URLs and existing absolute local directory paths. The desktop opens the target using its configured browser or file manager, so the handler’s own routing policy applies. Ordinary files and remote file URIs stay with the routed app’s opener. The socket does not run commands supplied by routed apps.
 - The root-owned runtime registry associates repeat launches with the original app’s route and namespace. Policy changes require the app to stop. Shared leases keep the namespace in place during repeat launches. Detached processes keep it alive until they exit.
 - A dedicated VPN location gives the app a namespace with only loopback and WireGuard. The WireGuard UDP socket stays in the host namespace. The armed firewall checks the WireGuard mark, local UDP port, peer IPv4 address, and peer UDP port for both host and dedicated transports.
-- Saved PIA credentials are encrypted with a machine credential key. WireGuard private keys and generated profiles belong to the privileged service. Client requests and startup failures avoid logging credential values or provider configuration.
+- Saved PIA credentials are encrypted with a machine credential key. WireGuard private keys and generated profiles belong to the privileged service. The bounded diagnostic logs use predefined failure stages and selected context. They omit credential values, provider response bodies, keys, app arguments, and environment values. The privileged log is readable through the account-owned control socket.
 
 ## Checks
 

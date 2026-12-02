@@ -1,3 +1,5 @@
+source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
+
 app_netns_dir=/run/netns
 app_netns_config=/etc/netns
 
@@ -63,7 +65,7 @@ app_cleanup() {
 
 start_app_namespace() {
     local attempt
-    ip netns add "$namespace" || return 1
+    diagnostic_run app-namespace-create ip netns add "$namespace" || return 1
     owns_netns=true
     # Keep the namespace occupied until cleanup, including before the app
     # enters it. Other namespace tools may reap empty named namespaces.
@@ -74,10 +76,10 @@ start_app_namespace() {
     namespace_keeper=$!
     for ((attempt=0; attempt<100; attempt++)); do
         if [[ /proc/$namespace_keeper/ns/net -ef $app_netns_dir/$namespace ]]; then break; fi
-        kill -0 "$namespace_keeper" 2>/dev/null || return 1
+        kill -0 "$namespace_keeper" 2>/dev/null || { diagnostic_failure app-namespace-keeper-exit; return 1; }
         sleep .01
     done
-    ((attempt < 100)) || return 1
+    ((attempt < 100)) || { diagnostic_failure app-namespace-keeper-timeout; return 1; }
     mkdir -p -m755 "$app_netns_config" || return 1
     mkdir -m755 -- "$app_netns_config/$namespace" || return 1
     owns_netns_dns=true
@@ -101,13 +103,13 @@ start_app_tunnel() {
     peer_ip=${endpoint%:*} peer_port=${endpoint##*:}
     ipv4 "$peer_ip" && valid_port "$peer_port" || return 1
 
-    start_app_namespace "${dns[@]}" || return 1
+    diagnostic_run app-namespace-setup start_app_namespace "${dns[@]}" || return 1
     # WireGuard retains its UDP socket in the namespace where it was created.
     # The app sees only loopback and WireGuard, with no physical veth to use.
-    ip link add "$namespace" type wireguard || return 1
+    diagnostic_run app-wireguard-interface ip link add "$namespace" type wireguard || return 1
     owns_wireguard=true
     app_iface=$namespace
-    ip link set "$app_iface" netns "$namespace" || return 1
+    diagnostic_run app-wireguard-move ip link set "$app_iface" netns "$namespace" || return 1
     wireguard_moved=true
     ip -n "$namespace" address add "$address" dev "$app_iface" &&
         ip -n "$namespace" link set "$app_iface" mtu 1420 up || return 1
@@ -157,13 +159,13 @@ app_policy() {
     app_iface=$inside
     # Strict reverse-path checks can select the host tunnel for the app's
     # source and drop its ARP requests. The forward chain pins the source.
-    sysctl -qw "net/ipv4/conf/$veth/rp_filter=2" || return 1
+    diagnostic_run app-veth-rp-filter sysctl -qw "net/ipv4/conf/$veth/rp_filter=2" || return 1
     if [[ $mode == direct ]]; then
         reverse_mark="iifname \"$veth\" oifname \"$uplink\" meta nfproto ipv4 ct mark set $bootstrap_mark"
     else
         route_table=$wgmark
     fi
-    ip netns exec "$namespace" nft -f - <<RULES >&2 || return 1
+    diagnostic_run app-namespace-firewall ip netns exec "$namespace" nft -f - <<RULES >&2 || return 1
 table inet walker_app {
     chain output {
         type filter hook output priority -20; policy drop;
@@ -173,7 +175,7 @@ table inet walker_app {
 }
 RULES
 
-    nft -f - <<RULES >&2 || return 1
+    diagnostic_run app-host-firewall nft -f - <<RULES >&2 || return 1
 table inet $namespace {
     chain input {
         type filter hook input priority -20; policy accept;
@@ -195,14 +197,14 @@ table inet $namespace {
 RULES
     # Stop route lookup if the selected table has no route even during a
     # host firewall reload.
-    ip -4 rule add pref "$app_deny_pref" iif "$veth" prohibit >&2 || return 1
+    diagnostic_run app-fallback-prohibit ip -4 rule add pref "$app_deny_pref" iif "$veth" prohibit >&2 || return 1
     app_route_denied=true
-    ip -4 rule add pref "$app_route_pref" iif "$veth" lookup "$route_table" >&2 || return 1
+    diagnostic_run app-policy-lookup ip -4 rule add pref "$app_route_pref" iif "$veth" lookup "$route_table" >&2 || return 1
     app_route_table=$route_table
     if [[ $mode == direct ]]; then
         [[ $uplink_index =~ ^[0-9]+$ ]] || return 1
         local indices="$link_index . $uplink_index"
-        printf 'add element inet walkervpn direct { %s }\n' "$indices" | nft -f - >&2 || return 1
+        printf 'add element inet walkervpn direct { %s }\n' "$indices" | diagnostic_run app-direct-firewall nft -f - >&2 || return 1
         pair=$indices
         printf '%s %s %s\n' "$veth" "$uplink" "$pair" > "$run/direct-$namespace" || return 1
     fi
@@ -240,35 +242,37 @@ start_forwarded_app() {
     local link_index uplink addresses gateway address inside=${namespace}_s
     local -a dns=()
     if [[ $mode == direct ]]; then
-        uplink=$(physical_link) || { fail 'No active physical IPv4 link was found.'; return; }
+        uplink=$(physical_link) || { diagnostic_failure physical-ipv4-uplink-missing; fail 'No active physical IPv4 link was found.'; return; }
         if [[ $(sysctl -n "net/ipv4/conf/$uplink/forwarding") != 1 ]]; then
             app_failure "IPv4 forwarding is disabled on $uplink. Enable forwarding for this uplink in the system configuration to use an excluded app."
             return
         fi
     else
         uplink=$iface
-        tunnel_is_up || { fail 'The host VPN tunnel is unavailable.'; return; }
+        tunnel_is_up || { diagnostic_failure host-tunnel-unavailable; fail 'The host VPN tunnel is unavailable.'; return; }
         # Also cover a host tunnel already running at service upgrade.
-        sysctl -qw "net/ipv4/conf/$uplink/forwarding=1" || return 1
+        diagnostic_run app-host-tunnel-forwarding sysctl -qw "net/ipv4/conf/$uplink/forwarding=1" || return 1
     fi
     mapfile -t dns < <(link_dns "$uplink" | sed 's/^/nameserver /')
-    (("${#dns[@]}")) || { fail 'The selected uplink has no IPv4 DNS servers.'; return; }
-    addresses=$(app_veth_addresses) || { fail 'Could not allocate an IPv4 subnet for the app.'; return; }
+    (("${#dns[@]}")) || { diagnostic_failure app-uplink-dns-missing; fail 'The selected uplink has no IPv4 DNS servers.'; return; }
+    addresses=$(app_veth_addresses) || { diagnostic_failure app-subnet-allocation; fail 'Could not allocate an IPv4 subnet for the app.'; return; }
     read -r gateway address <<< "$addresses"
-    start_app_namespace "${dns[@]}" || return 1
-    ip link add "${namespace}_d" type veth peer name "$inside" netns "$namespace" || return 1
+    diagnostic_run app-namespace-setup start_app_namespace "${dns[@]}" || return 1
+    diagnostic_run app-veth-create ip link add "${namespace}_d" type veth peer name "$inside" netns "$namespace" || return 1
     veth=${namespace}_d
-    ip -4 address add "$gateway/30" dev "$veth" &&
-        ip link set dev "$veth" up &&
-        ip -n "$namespace" -4 address add "$address/30" dev "$inside" &&
-        ip -n "$namespace" link set dev "$inside" up &&
-        ip -n "$namespace" -4 route add default via "$gateway" dev "$inside" || return 1
-    app_policy || { fail 'Could not install the app isolation policy.'; return; }
-    sysctl -qw "net/ipv4/conf/$veth/forwarding=1"
+    diagnostic_run app-veth-host-address ip -4 address add "$gateway/30" dev "$veth" &&
+        diagnostic_run app-veth-host-up ip link set dev "$veth" up &&
+        diagnostic_run app-veth-namespace-address ip -n "$namespace" -4 address add "$address/30" dev "$inside" &&
+        diagnostic_run app-veth-namespace-up ip -n "$namespace" link set dev "$inside" up &&
+        diagnostic_run app-namespace-default-route ip -n "$namespace" -4 route add default via "$gateway" dev "$inside" || return 1
+    diagnostic_run app-egress-policy app_policy || { fail 'Could not install the app isolation policy.'; return; }
+    diagnostic_run app-veth-forwarding sysctl -qw "net/ipv4/conf/$veth/forwarding=1"
 }
 
 launch_app() {
     local app_kind app_id uid gid home user_entry job forward_files argc result=0 cleanup_uid=
+    local diagnostic_started=$EPOCHREALTIME diagnostic_start_system diagnostic_kind= diagnostic_namespace=
+    diagnostic_start_system=$(diagnostic_system)
     mode= region= namespace= work= veth= pair= active_record= active_lease= app_iface=
     owns_netns=false owns_netns_dns=false owns_wireguard=false wireguard_moved=false app_peer= namespace_keeper=
     app_route_table= app_route_denied=false
@@ -294,55 +298,69 @@ launch_app() {
         ., "\u0000"
     ' -- "${app_session_keys[@]}" <<< "$request")
     if (( ${#fields[@]} < 8 )); then
+        local request_job
+        request_job=$(jq -r '.job | strings | select(test("^[a-f0-9-]{36}$"))' <<< "$request" 2>/dev/null)
+        if [[ -n $request_job ]]; then diagnostic_id=$request_job; fi
+        diagnostic_failure invalid-app-request 1 'Invalid route, app ID, kind, region or argument bounds.'
         fail 'The app request contained invalid launch information.'
         return
     fi
     mode=${fields[0]} app_kind=${fields[1]} app_id=${fields[2]}
     job=${fields[3]} forward_files=${fields[4]} argc=${fields[5]}
     region=${fields[6]}
+    diagnostic_id=$job diagnostic_app=$app_id diagnostic_route=$mode diagnostic_region=$region
+    diagnostic_kind=$app_kind
+    diagnostic_run supervisor-tracking diagnostic_track_launch || :
+    printf 'Walker VPN app launch job %s\n' "$job" >&2
     args=("${fields[@]:7:argc}")
     session=("${fields[@]:7+argc}")
     user_entry=$(getent passwd "$account") || { fail 'The desktop account could not be found.'; return; }
     IFS=: read -r _ _ uid gid _ home _ <<< "$user_entry"
     [[ $uid =~ ^[0-9]+$ ]] && (( uid > 0 )) || return 1
-    acquire && guard_init || { fail 'The app firewall could not be initialized.'; return; }
+    diagnostic_run manager-lock acquire && diagnostic_run firewall-initialize guard_init || { fail 'The app firewall could not be initialized.'; return; }
     if [[ -n $app_id ]]; then
         active_record=$run/active-$app_kind-$app_id
         if [[ -f $active_record ]]; then
             local running_mode running_region registered
             registered=$(< "$active_record")
             read -r namespace app_iface running_mode work running_region <<< "$registered" || return 1
+            diagnostic_namespace=$namespace
             if [[ -e $app_netns_dir/$namespace && -f $work/lease ]]; then
                 [[ $mode == "$running_mode" && $region == "${running_region:-host}" ]] ||
                     { fail 'Close the running app before using a different VPN route.'; return; }
                 exec {active_lease}<"$work/lease" || return 1
                 if ! flock -sn "$active_lease" ||
                     [[ ! -f $active_record || $(< "$active_record") != "$registered" ]]; then
+                    diagnostic_failure app-namespace-lease-busy
                     printf 'RETRY\n'
                     return 1
                 fi
                 if [[ $mode == vpn && $region == host ]]; then ensure_host_for_app || return 1; fi
-                run_app_in_namespace || result=$?
-                printf '%s\n' "$result" > "$run/result-$job"
+                diagnostic_run supervisor-tracking diagnostic_track_launch || :
+                diagnostic_run app-namespace-exit run_app_in_namespace || result=$?
+                diagnostic_run app-result-write tee "$run/result-$job" <<< "$result" >/dev/null || return 1
+                diagnostic_run supervisor-tracking-cleanup diagnostic_untrack_launch || :
                 return "$result"
             fi
             rm -f -- "$active_record" || return 1
         fi
     fi
     if [[ -n $app_id && $mode == vpn && $region == host ]]; then ensure_host_for_app || return 1; fi
-    work=$(mktemp -d "$run/app.XXXXXXXX") || return 1
+    work=$(diagnostic_run app-workdir mktemp -d "$run/app.XXXXXXXX") || return 1
     namespace="wv$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
-    trap app_cleanup EXIT
-    trap 'exit 143' TERM HUP INT
+    diagnostic_namespace=$namespace
+    diagnostic_run supervisor-tracking diagnostic_track_launch || :
+    trap 'diagnostic_run app-namespace-cleanup app_cleanup' EXIT
+    trap 'diagnostic_failure supervisor-signal 143; exit 143' TERM HUP INT
     if [[ $mode == direct ]] || { [[ $region == host ]] && tunnel_exists; }; then
-        start_forwarded_app || return 1
+        diagnostic_run app-forwarded-route start_forwarded_app || return 1
     elif [[ $region != host ]]; then
-        start_app_tunnel "$region" || { fail 'Could not connect to the app’s selected VPN location.'; return; }
+        diagnostic_run app-dedicated-tunnel start_app_tunnel "$region" || { fail 'Could not connect to the app’s selected VPN location.'; return; }
     elif [[ -n $app_id ]] || guard_armed || [[ -e $run/armed ]]; then
         fail 'Connect the host VPN or select a separate VPN location for this app.'
         return
     else
-        start_app_tunnel optimal || { fail 'Could not register a WireGuard peer for this app.'; return; }
+        diagnostic_run app-dedicated-tunnel start_app_tunnel optimal || { fail 'Could not register a WireGuard peer for this app.'; return; }
     fi
     if [[ $app_kind == flatpak ]]; then
         mkdir "$work/monitor" || return 1
@@ -357,12 +375,13 @@ launch_app() {
         exec {active_lease}>"$work/lease" || return 1
         printf '%s %s %s %s %s\n' "$namespace" "$app_iface" "$mode" "$work" "$region" > "$active_record" || return 1
     fi
-    run_app_in_namespace || result=$?
+    diagnostic_run app-namespace-exit run_app_in_namespace || result=$?
     wait_for_app_processes "$namespace" "$uid"
     cleanup_uid=$uid
     trap - EXIT
-    app_cleanup || result=1
-    printf '%s\n' "$result" > "$run/result-$job"
+    diagnostic_run app-namespace-cleanup app_cleanup || result=1
+    diagnostic_run app-result-write tee "$run/result-$job" <<< "$result" >/dev/null || return 1
+    diagnostic_run supervisor-tracking-cleanup diagnostic_untrack_launch || :
     return "$result"
 }
 
@@ -397,6 +416,9 @@ run_app_in_namespace() {
     release
     (
         if [[ -n $active_lease ]]; then exec {active_lease}>&-; fi
+        export diagnostic_file diagnostic_source diagnostic_action diagnostic_id
+        export diagnostic_app diagnostic_route diagnostic_region
+        export diagnostic_kind diagnostic_namespace diagnostic_backend diagnostic_started diagnostic_start_system
         exec ip netns exec "$namespace" bash "$lib/app-inside.sh" "$uid" "$gid" "$account" \
             "$home" "$namespace" "$app_iface" "$app_kind" "$app_id" "$work" "$forward_files" \
             "${#session[@]}" "${session[@]}" "${args[@]}"

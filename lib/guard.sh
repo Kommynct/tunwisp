@@ -1,3 +1,5 @@
+source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
+
 run=/run/walker-vpn
 state=/var/lib/walker-vpn
 iface=walkvpn0
@@ -27,7 +29,7 @@ valid_region() { [[ $1 =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; }
 
 guard_init() {
     local api_uid rules installed uid_rule mark_rule endpoint record veth uplink pair wanted=either
-    api_uid=$(id -u walker-vpn-api) || return 1
+    api_uid=$(diagnostic_run api-service-account id -u walker-vpn-api) || return 1
     if [[ -e $run/armed ]]; then wanted=on; fi
     if ! guard_check "$wanted"; then
         local replace_table= restore_output= restore_forward=
@@ -38,7 +40,7 @@ guard_init() {
             restore_output="add rule inet walkervpn output jump block_output"
             restore_forward="add rule inet walkervpn forward jump block_forward"
         fi
-        nft -f - <<RULES || return 1
+        diagnostic_run nft-transaction nft -f - <<RULES || return 1
 $replace_table
 table inet walkervpn {
     set bootstrap {
@@ -125,13 +127,15 @@ RULES
     IFS='|' read -r uid_rule mark_rule <<< "$installed"
     case "$uid_rule" in
         "$api_uid $api_uid main") ;;
-        '') ip -4 rule add pref "$api_uid_pref" uidrange "$api_uid-$api_uid" lookup main || return 1 ;;
-        *) printf 'The routing priority %s is already in use.\n' "$api_uid_pref" >&2; return 1 ;;
+        '') diagnostic_run api-source-rule ip -4 rule add pref "$api_uid_pref" uidrange "$api_uid-$api_uid" lookup main || return 1 ;;
+        *) diagnostic_failure routing-priority-conflict 1 "Priority $api_uid_pref (IPv4) is already in use."
+           printf 'The routing priority %s is already in use.\n' "$api_uid_pref" >&2; return 1 ;;
     esac
     case "$mark_rule" in
         "$bootstrap_mark main") ;;
-        '') ip -4 rule add pref "$bootstrap_pref" fwmark "$bootstrap_mark" lookup main || return 1 ;;
-        *) printf 'The routing priority %s is already in use.\n' "$bootstrap_pref" >&2; return 1 ;;
+        '') diagnostic_run bootstrap-source-rule ip -4 rule add pref "$bootstrap_pref" fwmark "$bootstrap_mark" lookup main || return 1 ;;
+        *) diagnostic_failure routing-priority-conflict 1 "Priority $bootstrap_pref (IPv4) is already in use."
+           printf 'The routing priority %s is already in use.\n' "$bootstrap_pref" >&2; return 1 ;;
     esac
 }
 
@@ -200,11 +204,11 @@ guard_status() {
 
 guard_set() {
     local api_uid redirects=
-    api_uid=$(id -u walker-vpn-api) || return 1
+    api_uid=$(diagnostic_run api-service-account id -u walker-vpn-api) || return 1
     if [[ $1 == on ]]; then
         redirects=$'add rule inet walkervpn output jump block_output\nadd rule inet walkervpn forward jump block_forward'
     fi
-    nft -f - <<RULES || return 1
+    diagnostic_run nft-transaction nft -f - <<RULES || return 1
 flush chain inet walkervpn output
 flush chain inet walkervpn forward
 add rule inet walkervpn output meta skuid $api_uid jump api_only
@@ -220,7 +224,7 @@ guard_peer() {
         port=$(wg show "$iface" listen-port) && valid_port "$port" || return 1
         setting="add element inet walkervpn host_peer { $port . ${1%:*} . ${1##*:} }"
     fi
-    nft -f - <<RULES
+    diagnostic_run nft-transaction nft -f - <<RULES
 flush set inet walkervpn host_peer
 $setting
 RULES
@@ -247,8 +251,8 @@ tunnel_down() {
         ip "$family" rule del pref "$tunnel_pref" not fwmark "$wgmark" table "$wgmark" 2>/dev/null || :
     done
     if tunnel_exists; then
-        [[ -f $profile ]] || return 1
-        wg-quick down "$profile" >&2 || return 1
+        [[ -f $profile ]] || { diagnostic_failure host-profile-missing; return 1; }
+        diagnostic_run wg-quick-down wg-quick down "$profile" >&2 || return 1
     elif [[ -f $profile ]]; then
         if ! systemctl is-active --quiet systemd-resolved; then
             while IFS= read -r line; do
@@ -262,31 +266,34 @@ tunnel_down() {
 tunnel_up() {
     local endpoint family rules
     endpoint=$(awk '$1 == "Endpoint" { print $3 }' "$profile")
-    rules=$(ip -4 -j rule show) || return 1
+    rules=$(diagnostic_run ipv4-rule-query ip -4 -j rule show) || return 1
     if jq -e --argjson pref "$tunnel_return_pref" 'any(.[]; .priority == $pref)' <<< "$rules" >/dev/null; then
+        diagnostic_failure routing-priority-conflict 1 "IPv4 return priority $tunnel_return_pref is already in use."
         printf 'The routing priority %s is already in use.\n' "$tunnel_return_pref" >&2
         return 1
     fi
     for family in -4 -6; do
-        rules=$(ip "$family" -j rule show) || return 1
+        rules=$(diagnostic_run routing-rule-query ip "$family" -j rule show) || return 1
         if jq -e --argjson pref "$tunnel_pref" 'any(.[]; .priority == $pref)' <<< "$rules" >/dev/null; then
+            diagnostic_failure routing-priority-conflict 1 "Priority $tunnel_pref ($family) is already in use."
             printf 'The routing priority %s is already in use.\n' "$tunnel_pref" >&2
             return 1
         fi
         if [[ -n $(ip "$family" route show table "$wgmark" 2>/dev/null) ]]; then
+            diagnostic_failure routing-table-conflict 1 "Table $wgmark ($family) is already in use."
             printf 'The routing table %s is already in use.\n' "$wgmark" >&2
             return 1
         fi
     done
-    wg-quick up "$profile" >&2 || return 1
-    if ! guard_peer "$endpoint" ||
-        ! sysctl -qw "net/ipv4/conf/$iface/forwarding=1" ||
-        ! sysctl -q net.ipv4.conf.all.src_valid_mark=1 ||
-        ! ip -4 route add default dev "$iface" table "$wgmark" ||
-        ! ip -6 route add default dev "$iface" table "$wgmark" ||
-        ! ip -4 rule add pref "$tunnel_return_pref" iif "$iface" table main suppress_prefixlength 0 ||
-        ! ip -4 rule add pref "$tunnel_pref" not fwmark "$wgmark" table "$wgmark" ||
-        ! ip -6 rule add pref "$tunnel_pref" not fwmark "$wgmark" table "$wgmark"; then
+    diagnostic_run wg-quick-up wg-quick up "$profile" >&2 || return 1
+    if ! diagnostic_run host-peer-firewall guard_peer "$endpoint" ||
+        ! diagnostic_run host-interface-forwarding sysctl -qw "net/ipv4/conf/$iface/forwarding=1" ||
+        ! diagnostic_run host-source-mark sysctl -q net.ipv4.conf.all.src_valid_mark=1 ||
+        ! diagnostic_run host-ipv4-default-route ip -4 route add default dev "$iface" table "$wgmark" ||
+        ! diagnostic_run host-ipv6-default-route ip -6 route add default dev "$iface" table "$wgmark" ||
+        ! diagnostic_run host-return-rule ip -4 rule add pref "$tunnel_return_pref" iif "$iface" table main suppress_prefixlength 0 ||
+        ! diagnostic_run host-ipv4-rule ip -4 rule add pref "$tunnel_pref" not fwmark "$wgmark" table "$wgmark" ||
+        ! diagnostic_run host-ipv6-rule ip -6 rule add pref "$tunnel_pref" not fwmark "$wgmark" table "$wgmark"; then
         tunnel_down || :
         return 1
     fi

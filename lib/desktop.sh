@@ -1,4 +1,14 @@
 source "${BASH_SOURCE[0]%/*}/desktop-entry.sh"
+source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
+
+desktop_failure() {
+    diagnostic_failure "$1"
+    if [[ ${desktop_feedback:-} != stderr && ${diagnostic_id:-} =~ ^[a-f0-9-]{36}$ ]]; then
+        notify "$2 (incident $diagnostic_id)"
+    else
+        notify "$2"
+    fi
+}
 
 desktop_data=${XDG_DATA_HOME:-$HOME/.local/share}
 desktop_root=${XDG_STATE_HOME:-$HOME/.local/state}/walker-vpn/apps
@@ -82,7 +92,7 @@ flatpak_command() {
             if [[ -f $desktop_root/$id/mode && -f $desktop_root/$id/kind &&
                 $(< "$desktop_root/$id/kind") == flatpak ]]; then
                 if [[ $unsupported == true || ( -n $command && ! $command =~ ^[A-Za-z0-9_./][A-Za-z0-9_./+-]*$ ) ]]; then
-                    notify 'Could not apply this Flatpak’s saved route to its launch options.'
+                    desktop_failure flatpak-launch-options 'Could not apply this Flatpak’s saved route to its launch options.'
                     return 1
                 fi
                 if [[ $argument != "$candidate" ]]; then
@@ -91,7 +101,7 @@ flatpak_command() {
                         branch=${BASH_REMATCH[2]}
                         cached=true
                     else
-                        notify 'Could not apply this Flatpak’s saved route to that reference.'
+                        desktop_failure flatpak-launch-reference 'Could not apply this Flatpak’s saved route to that reference.'
                         return 1
                     fi
                 fi
@@ -99,13 +109,13 @@ flatpak_command() {
                 # An explicit command-line selection must still match it.
                 if [[ $forwarding == false && -z $command && ( -n $arch || -n $branch ) ]]; then
                     if ! current_ref=$(flatpak info --show-ref "$candidate"); then
-                        notify 'Could not find the Flatpak’s installed deployment.'
+                        desktop_failure flatpak-deployment-missing 'Could not find the Flatpak’s installed deployment.'
                         return 1
                     fi
                     IFS=/ read -r _ current_id current_arch current_branch <<< "$current_ref"
                     if [[ $current_id != "$candidate" || ( -n $arch && $arch != "$current_arch" ) ||
                         ( -n $branch && $branch != "$current_branch" ) ]]; then
-                        notify 'The requested Flatpak deployment differs from the one managed by Walker VPN.'
+                        desktop_failure flatpak-deployment-mismatch 'The requested Flatpak deployment differs from the one managed by Walker VPN.'
                         return 1
                     fi
                 fi
@@ -253,6 +263,7 @@ close_app_before_change() {
         locked=false
         if flock -n "$app_lock"; then locked=true; fi
         running=$(app_processes "$id" "$kind" "$source") || {
+            diagnostic_failure app-process-check
             notify "Could not verify that $name is closed."
             return 2
         }
@@ -263,6 +274,10 @@ close_app_before_change() {
             fi
             flock -u "$app_lock" || return 1
         fi
+        if [[ ${desktop_feedback:-} == stderr ]]; then
+            desktop_failure app-running 'Close the app first, then try again.'
+            return 2
+        fi
         if (( deadline == 0 )); then
             reply=$(choose "Reopen $name with its new VPN route? Save your work first" \
                 'Close and reopen app' 'Cancel') || return 2
@@ -271,11 +286,13 @@ close_app_before_change() {
             continue
         fi
         if (( SECONDS >= deadline )); then
+            diagnostic_failure app-close-timeout
             notify "$name is still running. Its VPN routing was not changed."
             return 2
         fi
         if [[ -n $running ]]; then
             windows=$(app_windows "$running") || {
+                diagnostic_failure app-window-check
                 notify "Could not check $name's windows. Its VPN routing was not changed."
                 return 2
             }
@@ -457,7 +474,7 @@ repair_flatpak_export() (
     if [[ ! -f $record/export-stamp || $(< "$record/export-stamp") != "$stamp" ||
         ! -f $desktop_data/applications/$id ]]; then
         mkdir -p -- "$desktop_data/applications" || return 1
-        flatpak override --user --unshare=network "${id%.desktop}" || return 1
+        diagnostic_run flatpak-network-override flatpak override --user --unshare=network "${id%.desktop}" || return 1
         refresh_flatpak_entry "$id" "$id" "$record" false || return 1
         for shortcut in "$record/shortcuts/"*.desktop; do
             [[ -f $shortcut/generated ]] || continue
@@ -568,7 +585,7 @@ sync_saved_launchers() (
             rm -f -- "$updated"
             return 1
         fi
-        sync_shortcuts "$id" "$source" "$kind" || return 1
+        diagnostic_run sync-shortcuts sync_shortcuts "$id" "$source" "$kind" || return 1
     done
     touch "$desktop_root/.shortcut-format-2" || return 1
     refresh_desktop_launchers
@@ -584,14 +601,14 @@ restore_desktop_files() (
     kind=$(< "$record/kind")
     # Preserve any launcher edits made since enabling app routing.
     if [[ -f $target ]] && ! cmp -s "$target" "$record/generated"; then
-        notify 'This desktop file was edited. Restore or move it before removing VPN routing.'
+        desktop_failure launcher-edited 'This desktop file was edited. Restore or move it before removing VPN routing.'
         return 1
     fi
     for entry in "$record/shortcuts/"*; do
         [[ -f $entry/generated ]] || continue
         shortcut=$desktop_data/applications/${entry##*/}
         if [[ -f $shortcut ]] && ! cmp -s "$shortcut" "$entry/generated"; then
-            notify 'A related shortcut was edited. Restore or move it before removing VPN routing.'
+            desktop_failure shortcut-edited 'A related shortcut was edited. Restore or move it before removing VPN routing.'
             return 1
         fi
     done
@@ -633,7 +650,7 @@ restore_desktop() (
     [[ -f $record/kind ]] || return 0
     kind=$(< "$record/kind")
     source=$(desktop_file "$id") || source=$record/generated
-    open_app_lock "$id" || return 1
+    diagnostic_run desktop-app-lock open_app_lock "$id" || return 1
     if ! flock -n "$app_lock" || ! app_closed "$id" "$kind" "$source"; then
         notify "Quit ${id%.desktop} completely before restoring its routing."
         return 1
@@ -651,7 +668,7 @@ reopen_routed_app() {
     # The desktop launcher calls back into Walker VPN and needs the app lock.
     exec {app_lock}>&- {desktop_lock}>&-
     if [[ -z $launcher ]] || ! gio launch "$launcher"; then
-        notify 'VPN routing changed, but the app could not be reopened.'
+        desktop_failure app-reopen 'VPN routing changed, but the app could not be reopened.'
     fi
     return 0
 }
@@ -677,12 +694,14 @@ install_desktop() (
         id=$owner
     fi
     record=$desktop_root/$id
+    local diagnostic_app=$id
     if [[ $mode == default && ! -f $record/mode ]]; then return 0; fi
     if [[ -f $record/region ]]; then previous_region=$(< "$record/region"); fi
     if [[ -f $record/mode && $(< "$record/mode") == "$mode" &&
         ( $mode != vpn || $region == "$previous_region" ) ]]; then return 0; fi
     target=$desktop_data/applications/$id
-    source=$(desktop_file "$id") || { [[ -f $record/generated ]] && source=$record/generated; } || return 1
+    source=$(desktop_file "$id") || { [[ -f $record/generated ]] && source=$record/generated; } ||
+        { diagnostic_failure desktop-entry-missing; return 1; }
     name=$(desktop_value "$source" Name)
     if [[ -f $record/kind ]]; then
         kind=$(< "$record/kind")
@@ -690,7 +709,7 @@ install_desktop() (
         flatpak info "${id%.desktop}" >/dev/null 2>&1; then
         kind=flatpak
     fi
-    open_app_lock "$id" || return 1
+    diagnostic_run desktop-app-lock open_app_lock "$id" || return 1
     close_app_before_change "$id" "$kind" "$source" "${name:-${id%.desktop}}" reopen || return $?
     if [[ -f $record/mode ]]; then
         if [[ $mode == default ]]; then
@@ -705,11 +724,11 @@ install_desktop() (
         fi
         if [[ -e $desktop_root/commands/$id ]]; then source=$record/launcher; fi
         if ! cmp -s "$source" "$record/generated"; then
-            notify 'The managed launcher changed. Restore it before switching routing.'
+            desktop_failure launcher-edited 'The managed launcher changed. Restore it before switching routing.'
             return 1
         fi
         if [[ $kind == flatpak ]]; then
-            flatpak override --user --unshare=network "${id%.desktop}" || return 1
+            diagnostic_run flatpak-network-override flatpak override --user --unshare=network "${id%.desktop}" || return 1
         fi
         if [[ $mode == vpn ]]; then save_app_region "$record" "$region" || return 1; fi
         local next_mode
@@ -724,21 +743,22 @@ install_desktop() (
     fi
     source=$(desktop_file "$id") || return 1
     if [[ $source == "$desktop_root/commands/$id" ]]; then target=$record/launcher; fi
-    [[ $(desktop_value "$source" Hidden) != true && $(desktop_value "$source" Terminal) != true ]] || return 1
+    [[ $(desktop_value "$source" Hidden) != true && $(desktop_value "$source" Terminal) != true ]] ||
+        { diagnostic_failure desktop-entry-unsupported; return 1; }
     command=$(desktop_value "$source" Exec)
-    [[ -n $command ]] || return 1
+    [[ -n $command ]] || { diagnostic_failure desktop-entry-exec-missing; return 1; }
     if [[ $kind == flatpak ]]; then
-        flatpak_executable "${id%.desktop}" >/dev/null || return 1
+        diagnostic_run flatpak-entrypoint flatpak_executable "${id%.desktop}" >/dev/null || return 1
     else
         shim=$(desktop_executable "$command") || shim=
         shim=${shim##*/}
         can_route_command "$shim" || shim=
         if [[ -n $shim && -e $command_dir/$shim ]]; then
-            notify "Another saved routing policy already owns the $shim command."
+            desktop_failure command-shim-conflict "Another saved routing policy already owns the $shim command."
             return 1
         fi
     fi
-    mkdir -- "$record" || return 1
+    diagnostic_run desktop-policy-directory mkdir -- "$record" || return 1
     trap 'if [[ -n $shim ]]; then rm -f -- "$command_dir/$shim"; fi; rm -rf -- "$record"' EXIT
     printf '%s\n' "$kind" > "$record/kind"
     printf '%s\n' "$mode" > "$record/mode"
@@ -752,13 +772,14 @@ install_desktop() (
         printf '#!/usr/bin/env bash\nexec walker-vpn desktop %q -- %q "$@"\n' \
             "$id" "$shim" > "$command_dir/$shim" && chmod 700 "$command_dir/$shim" || return 1
     fi
-    render_desktop "$source" "$id" "$kind" > "$record/generated" || return 1
+    diagnostic_run render-desktop-entry render_desktop "$source" "$id" "$kind" > "$record/generated" || return 1
     temporary=$(mktemp "$desktop_data/applications/.walker.XXXXXXXX") || return 1
-    if [[ $kind == flatpak ]] && ! flatpak override --user --unshare=network "${id%.desktop}"; then
+    if [[ $kind == flatpak ]] && ! diagnostic_run flatpak-network-override flatpak override --user --unshare=network "${id%.desktop}"; then
         rm -f -- "$temporary"
         return 1
     fi
-    if ! cp -- "$record/generated" "$temporary" || ! mv -f -- "$temporary" "$target"; then
+    if ! diagnostic_run desktop-entry-copy cp -- "$record/generated" "$temporary" ||
+        ! diagnostic_run desktop-entry-replace mv -f -- "$temporary" "$target"; then
         rm -f -- "$temporary"
         if [[ $kind == flatpak ]]; then restore_network "${id%.desktop}" "$(< "$record/network")"; fi
         return 1
@@ -766,33 +787,53 @@ install_desktop() (
     trap - EXIT
     if [[ $target == "$desktop_data/applications/"* ]]; then
         if [[ -f $record/original ]]; then source=$record/original; fi
-        sync_shortcuts "$id" "$source" "$kind" || return 1
+        diagnostic_run sync-shortcuts sync_shortcuts "$id" "$source" "$kind" || return 1
         refresh_desktop_launchers
     fi
     if [[ $reopen == true ]]; then reopen_routed_app "$selected" "$id" "$mode"; fi
 )
 
 launch_desktop_protected() (
-    local launch_error_file failure attempt
-    launch_error_file=$(mktemp) || return 1
+    local launch_error_file failure attempt launch_job code
+    local diagnostic_id=${diagnostic_id:-$(< /proc/sys/kernel/random/uuid)}
+    local diagnostic_action=app diagnostic_app=$3 diagnostic_route=$1 diagnostic_region=${app_region:-host} diagnostic_kind=$2
+    local diagnostic_started=$EPOCHREALTIME diagnostic_start_system
+    diagnostic_start_system=$(diagnostic_system)
+    launch_job=$diagnostic_id
+    launch_error_file=$(diagnostic_run launch-feedback-file mktemp) || return 1
     trap 'rm -f -- "$launch_error_file"' EXIT
     for attempt in 1 2 3 4; do
-        : > "$launch_error_file"
-        if run_protected "$@" </dev/null; then return 0; fi
+        : > "$launch_error_file" || { diagnostic_failure launch-feedback-reset; return 1; }
+        if run_protected "$@" </dev/null; then return 0; else code=$?; fi
         failure=$(< "$launch_error_file")
         [[ $failure == RETRY && $attempt != 4 ]] || break
         sleep "$attempt"
     done
     case $failure in
-        'ERROR '*) notify "${failure#ERROR }" ;;
-        RETRY) notify 'The app is still shutting down. Try opening it again when it has closed.' ;;
-        *) notify 'Could not launch the application with its network policy.' ;;
+        'ERROR '*) diagnostic_failure launch-notified-rejected "$code"; notify "${failure#ERROR } (incident $diagnostic_id)" ;;
+        RETRY)
+            diagnostic_failure launch-notified-retry-exhausted "$code"
+            notify "The app is still shutting down. Try opening it again when it has closed. (incident $diagnostic_id)"
+            ;;
+        READY)
+            diagnostic_failure launch-notified-after-ready "$code"
+            notify "The application or its connection to Walker VPN failed after network-policy setup. Run walker-vpn logs (incident $diagnostic_id)."
+            ;;
+        RESULT-UNAVAILABLE)
+            diagnostic_failure launch-notified-result-unavailable "$code"
+            notify "Walker VPN could not confirm how the application exited after network-policy setup. Run walker-vpn logs (incident $diagnostic_id)."
+            ;;
+        *)
+            diagnostic_failure launch-notified-before-ready "$code"
+            notify "Could not launch the application with its network policy. Run walker-vpn logs (incident $diagnostic_id)."
+            ;;
     esac
     return 1
 )
 
 desktop_launch() (
     local id=${1:-} record kind mode source app_lock executable managed_command flatpak_command_override= app_region=host
+    local diagnostic_kind= diagnostic_route= diagnostic_region=
     desktop_id "$id" || return 2
     shift
     if [[ ${1:-} == --flatpak-command && ${2:-} =~ ^[a-zA-Z0-9_./][a-zA-Z0-9_./+-]*$ ]]; then
@@ -803,31 +844,32 @@ desktop_launch() (
     shift
     record=$desktop_root/$id
     if [[ -f $record/kind && $(< "$record/kind") == flatpak ]] && ! repair_flatpak_export "$id"; then
-        notify 'Could not refresh the Flatpak launcher while keeping its saved route.'
+        desktop_failure flatpak-launcher-refresh 'Could not refresh the Flatpak launcher while keeping its saved route.'
         return 1
     fi
-    open_app_lock "$id" || return 1
+    diagnostic_run desktop-app-lock open_app_lock "$id" || return 1
     local first_launch=false
     if flock -xn "$app_lock"; then
         first_launch=true
     elif ! flock -sn "$app_lock"; then
-        notify 'This app’s network route is being updated. Try again.'
+        desktop_failure app-route-locked 'This app’s network route is being updated. Try again.'
         return 1
     fi
     record=$desktop_root/$id
     if [[ ! -f $record/mode || ! -f $record/kind ]]; then
-        notify 'Enable the VPN-only policy for this app in Walker before launching it.'
+        desktop_failure app-route-missing 'Set a VPN-only policy for this app before launching it.'
         return 1
     fi
     kind=$(< "$record/kind")
     mode=$(< "$record/mode")
+    diagnostic_kind=$kind diagnostic_route=$mode
     if [[ -n ${required_mode:-} && $mode != "$required_mode" ]]; then
-        notify 'This launch requires the app’s VPN-only policy.'
+        desktop_failure app-route-mismatch 'This launch requires the app’s VPN-only policy.'
         return 1
     fi
     source=$(desktop_file "$id") || source=$record/generated
     if [[ $first_launch == true ]] && ! app_closed "$id" "$kind" "$source"; then
-        notify 'Quit the existing app completely before launching it with VPN routing.'
+        desktop_failure app-already-running 'Quit the existing app completely before launching it with VPN routing.'
         return 1
     fi
     if [[ $first_launch == true ]]; then
@@ -837,13 +879,14 @@ desktop_launch() (
             -f $record/kind && $(< "$record/kind") == "$kind" ]] || return 1
     fi
     if [[ $mode == vpn && -f $record/region ]]; then app_region=$(< "$record/region"); fi
+    diagnostic_region=$app_region
     if [[ $kind == flatpak ]]; then
         if ! executable=${flatpak_command_override:-$(flatpak_executable "${id%.desktop}")}; then
-            notify 'Could not read the installed Flatpak’s launch command.'
+            desktop_failure flatpak-entrypoint 'Could not read the installed Flatpak’s launch command.'
             return 1
         fi
         prepare_flatpak_session ||
-            { notify 'Flatpak could not initialize its DNS monitor.'; return 1; }
+            { desktop_failure flatpak-session-dns 'Flatpak could not initialize its DNS monitor.'; return 1; }
         launch_desktop_protected "$mode" flatpak "${id%.desktop}" "$executable" "$@"
     else
         # An older desktop override may still point into the previous system closure.
@@ -858,57 +901,10 @@ desktop_launch() (
     fi
 )
 
-choose_app_route() {
-    local id=$1 name=$2 current=default pick i
-    local -a modes=(default vpn direct)
-    local -a labels=('Follow system VPN' 'VPN only' 'Exclude from VPN · use regular internet')
-    if [[ -f $desktop_root/$id/mode ]]; then current=$(< "$desktop_root/$id/mode"); fi
-    for i in "${!modes[@]}"; do
-        if [[ ${modes[i]} == "$current" ]]; then labels[i]+=' · Current'; fi
-    done
-    pick=$(choose "$name · Network route" "${labels[@]}") || return 2
-    [[ $pick =~ ^[012]$ ]] || return 2
-    printf '%s\n' "${modes[pick]}"
-}
-
-configure_app_route() {
-    local selected=$1 owner=$2 name=$3 command_only=${4:-false} mode region=host
-    mode=$(choose_app_route "$owner" "$name") || return 2
-    if [[ $mode == vpn ]]; then
-        if [[ -f $desktop_root/$owner/region ]]; then region=$(< "$desktop_root/$owner/region"); fi
-        region=$(choose_vpn_region "$name · VPN location" "${region:-host}") || return 2
-    fi
-    if [[ $command_only == true && $mode != default ]]; then
-        local file=$desktop_root/commands/$selected
-        mkdir -p "$desktop_root/commands" || return 1
-        if [[ ! -e $file ]]; then
-            printf '[Desktop Entry]\nName=%s\nType=Application\nExec=%s\n' "$name" "$name" > "$file" || return 1
-        fi
-    fi
-    install_desktop "$selected" "$mode" "$region"
-}
-
-command_menu() {
-    local path command id picked
-    local -a commands=()
-    for path in /run/current-system/sw/bin/*; do
-        command=${path##*/}
-        [[ -f $path && -x $path ]] && can_route_command "$command" || continue
-        commands+=("$command")
-    done
-    (("${#commands[@]}")) || return 2
-    picked=$(choose 'Installed system commands' "${commands[@]}") || return 2
-    [[ $picked =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( picked < ${#commands[@]} )) || return 2
-    command=${commands[picked]}
-    id=walker-vpn-command.$command.desktop
-    configure_app_route "$id" "$id" "$command" true
-}
-
-app_menu() {
-    local dir file id name pick current owner
-    local -a ids=() names=() files=()
+desktop_catalog() {
+    local dir file id owner name icon mode region
+    local -a files=()
     local -A seen=()
-    local -a managed_ids=() managed_names=()
     while IFS= read -r dir; do
         for file in "$dir/"*.desktop; do
             [[ -f $file ]] || continue
@@ -918,64 +914,40 @@ app_menu() {
             files+=("$file")
         done
     done < <(desktop_roots)
-    if (( ${#files[@]} )); then
-        while IFS=$'\t' read -r id name owner; do
-            current=
-            if ! desktop_id "$owner" || [[ ! -f $desktop_root/$owner/shortcuts/$id/generated ]]; then owner=$id; fi
-            if [[ -f $desktop_root/$owner/mode ]]; then
-                current=$(< "$desktop_root/$owner/mode")
-                if [[ $current == vpn ]]; then current=' · VPN-only'; else current=' · Excluded'; fi
-            fi
-            if [[ -n $current ]]; then
-                managed_ids+=("$id")
-                managed_names+=("$name$current")
-            else
-                ids+=("$id")
-                names+=("$name")
-            fi
-        done < <(awk '
-            BEGINFILE { delete values; entry=0 }
-            /^\[/ { entry=($0=="[Desktop Entry]") }
-            entry && /^(Hidden|NoDisplay|Terminal|Exec|Name)=/ {
-                key=substr($0,1,index($0,"=")-1)
-                if (!(key in values)) values[key]=substr($0,length(key)+2)
+    (( ${#files[@]} )) || return 0
+    awk '
+        BEGINFILE { delete values; entry=0 }
+        /^\[/ { entry=($0=="[Desktop Entry]") }
+        entry && /^(Hidden|NoDisplay|Terminal|Exec|Name|Icon)=/ {
+            key=substr($0,1,index($0,"=")-1)
+            if (!(key in values)) values[key]=substr($0,length(key)+2)
+        }
+        ENDFILE {
+            if (values["Hidden"]!="true" && values["NoDisplay"]!="true" &&
+                values["Terminal"]!="true" && length(values["Exec"]) && length(values["Name"])) {
+                id=FILENAME
+                sub(/^.*\//,"",id)
+                gsub(/[[:cntrl:]]/," ",values["Name"])
+                split(values["Exec"], argv, /[[:space:]]+/)
+                gsub(/[[:cntrl:]]/," ",values["Icon"])
+                print id "\t" (argv[1]=="walker-vpn" && argv[2]=="desktop" ? (argv[3] ? argv[3] : id) : id) "\t" values["Name"] "\t" values["Icon"]
             }
-            ENDFILE {
-                if (values["Hidden"]!="true" && values["NoDisplay"]!="true" &&
-                    values["Terminal"]!="true" && length(values["Exec"]) && length(values["Name"])) {
-                    id=FILENAME
-                    sub(/^.*\//,"",id)
-                    gsub(/[[:cntrl:]]/," ",values["Name"])
-                    split(values["Exec"], argv, /[[:space:]]+/)
-                    print id "\t" values["Name"] "\t" (argv[1]=="walker-vpn" && argv[2]=="desktop" ? argv[3] : id)
-                }
-            }
-        ' "${files[@]}")
-    fi
-    ids=("${managed_ids[@]}" "${ids[@]}")
-    names=("${managed_names[@]}" "${names[@]}")
-    pick=$(choose 'Choose an app to route' "${names[@]}" 'Installed system commands…') || return 0
-    [[ $pick =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( pick <= ${#ids[@]} )) || return 1
-    local result=0
-    if (( pick == ${#ids[@]} )); then
-        command_menu || result=$?
-    else
-        local source
-        source=$(desktop_file "${ids[pick]}") || return 1
-        owner=$(shortcut_owner "${ids[pick]}" "$source") || return 1
-        configure_app_route "${ids[pick]}" "$owner" "${names[pick]%% · *}" || result=$?
-    fi
-    case $result in
-        0|2) return 0 ;;
-        *) notify 'Could not update app routing.'; return 1 ;;
-    esac
+        }
+    ' "${files[@]}" | while IFS=$'\t' read -r id owner name icon; do
+        if ! desktop_id "$owner" || [[ ! -f $desktop_root/$owner/shortcuts/$id/generated ]]; then owner=$id; fi
+        mode=default region=host
+        if [[ -r $desktop_root/$owner/mode ]]; then mode=$(< "$desktop_root/$owner/mode"); fi
+        if [[ $mode == vpn && -r $desktop_root/$owner/region ]]; then region=$(< "$desktop_root/$owner/region"); fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$mode" "$region" "$name" "$icon"
+    done
 }
 
 restore_all() {
     local entry result=0
     for entry in "$desktop_root/"*.desktop; do
         [[ -d $entry ]] || continue
-        restore_desktop "${entry##*/}" || result=1
+        local id=${entry##*/}
+        desktop_id "$id" && diagnostic_app=$id diagnostic_run restore-route restore_desktop "$id" || result=1
     done
     return "$result"
 }

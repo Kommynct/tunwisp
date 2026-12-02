@@ -41,6 +41,7 @@ source "$root/lib/desktop.sh"
 notify() { printf '%s\n' "$1" >> "$scratch/notice"; }
 sleep() { :; }
 run_protected() {
+    printf '%s\n' "$launch_job" >> "$scratch/jobs"
     printf '%s\n' "$*" >> "$scratch/attempts"
     if [[ $(wc -l < "$scratch/attempts") == 1 ]]; then
         printf 'RETRY\n' > "$launch_error_file"
@@ -50,9 +51,10 @@ run_protected() {
 launch_desktop_protected vpn native org.example.Client client 'two words'
 [[ $(wc -l < "$scratch/attempts") == 2 && ! -e $scratch/notice ]]
 [[ $(sort -u "$scratch/attempts" | wc -l) == 1 ]]
+[[ $(sort -u "$scratch/jobs" | wc -l) == 1 ]]
 run_protected() { printf 'ERROR Connect the host VPN first.\n' > "$launch_error_file"; return 1; }
 if launch_desktop_protected vpn native org.example.Client client; then exit 1; fi
-[[ $(< "$scratch/notice") == 'Connect the host VPN first.' ]]
+rg -q '^Connect the host VPN first\. \(incident [a-f0-9-]{36}\)$' "$scratch/notice"
 printf 'Host recovery honors saved location and manual disconnect. Launch retries only a pre-start shutdown conflict.\n'
 
 flatpak() {

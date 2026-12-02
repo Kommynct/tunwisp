@@ -4,15 +4,24 @@ pia_catalog_host=serverlist.piaservers.net
 pia_login_host=www.privateinternetaccess.com
 
 api_request() {
-    local host=$1 address=$2 port=$3
-    shift 3
+    local host=$1 address=$2 port=$3 operation=$4 response code http_status
+    shift 4
     ipv4 "$address" && valid_port "$port" || return 1
     printf 'add element inet walkervpn bootstrap { %s . %s timeout 100s }\n' "$address" "$port" |
-        nft -f - >/dev/null || return 1
-    setpriv --reuid=walker-vpn-api --regid=walker-vpn-api --clear-groups --no-new-privs \
-        curl --disable --noproxy '*' --ipv4 --proto '=https' --silent --show-error --fail \
-        --max-time 10 --connect-timeout 4 --max-filesize 4000000 \
-        --resolve "$host:$port:$address" "$@"
+        diagnostic_run provider-bootstrap-firewall nft -f - >/dev/null || return 1
+    response=$(
+        setpriv --reuid=walker-vpn-api --regid=walker-vpn-api --clear-groups --no-new-privs \
+            curl --disable --noproxy '*' --ipv4 --proto '=https' --silent --show-error --fail \
+            --max-time 10 --connect-timeout 4 --max-filesize 4000000 --write-out '\n%{http_code}' \
+            --resolve "$host:$port:$address" "$@"
+    ) || {
+        code=$?
+        http_status=${response##*$'\n'}
+        [[ $http_status =~ ^[0-9]{3}$ ]] || http_status=000
+        diagnostic_failure "$operation" "$code" "curl exit $code; HTTP $http_status (000 means no HTTP response)."
+        return "$code"
+    }
+    printf '%s\n' "${response%$'\n'*}"
 }
 
 pia_resolve() {
@@ -22,7 +31,7 @@ pia_resolve() {
         *) return 1 ;;
     esac
     for resolver in 1.1.1.1 1.0.0.1; do
-        address=$(api_request cloudflare-dns.com "$resolver" 443 \
+        address=$(api_request cloudflare-dns.com "$resolver" 443 provider-dns-https \
             -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$host&type=A" |
             jq -er '[.Answer[]? | select(.type == 1) | .data][0]') || continue
         if ipv4 "$address"; then
@@ -30,15 +39,16 @@ pia_resolve() {
             return 0
         fi
     done
+    diagnostic_failure provider-dns-no-ipv4 1 "No IPv4 answer for $host."
     return 1
 }
 
 pia_catalog() {
     local address response
     address=$(pia_resolve "$pia_catalog_host") || return 1
-    response=$(api_request "$pia_catalog_host" "$address" 443 \
+    response=$(api_request "$pia_catalog_host" "$address" 443 provider-catalog-https \
         "https://$pia_catalog_host/vpninfo/servers/v6") || return 1
-    printf '%s\n' "${response%%$'\n'*}" | jq -ec '
+    printf '%s\n' "${response%%$'\n'*}" | diagnostic_run provider-catalog-format jq -ec '
         [.regions[] | select(.offline != true and (.servers.wg | length > 0)) |
         select(.id | test("^[A-Za-z0-9_-]{1,64}$"))] | sort_by(.country, .name) |
         select(length > 0)'
@@ -47,17 +57,17 @@ pia_catalog() {
 pia_token() {
     local username=$1 password=$2 address boundary response
     [[ $username =~ ^p[0-9]{1,20}$ && -n $password && ${#password} -le 512 &&
-        $password != *$'\r'* && $password != *$'\n'* ]] || return 1
+        $password != *$'\r'* && $password != *$'\n'* ]] || { diagnostic_failure credential-format; return 1; }
     address=$(pia_resolve "$pia_login_host") || return 1
     boundary="walker-vpn-$(cat /proc/sys/kernel/random/uuid)"
     response=$(
         printf -- '--%s\r\nContent-Disposition: form-data; name="username"\r\n\r\n%s\r\n--%s\r\nContent-Disposition: form-data; name="password"\r\n\r\n%s\r\n--%s--\r\n' \
             "$boundary" "$username" "$boundary" "$password" "$boundary" |
-            api_request "$pia_login_host" "$address" 443 \
+            api_request "$pia_login_host" "$address" 443 provider-login-https \
                 -H "Content-Type: multipart/form-data; boundary=$boundary" \
                 --data-binary @- "https://$pia_login_host/api/client/v2/token"
     ) || return 1
-    jq -er '.token | strings | select(length > 0 and length < 4096)' <<< "$response"
+    diagnostic_run provider-token-missing jq -er '.token | strings | select(length > 0 and length < 4096)' <<< "$response"
 }
 
 pia_rank() {
@@ -85,7 +95,7 @@ pia_rank() {
             curl --disable --parallel --parallel-immediate --parallel-max 40 --config - <<< "$config" || :; } |
             awk -F '\t' '$1 + 0 > 0 && $2 ~ /^[A-Za-z0-9_-]+$/ { print }' | sort -g | cut -f2
     )
-    [[ -n $ranking ]] || return 1
+    [[ -n $ranking ]] || { diagnostic_failure provider-no-reachable-location; return 1; }
     printf '%s\n' "$ranking" > "$run/region-ranking"
     printf '%s\n' "$ranking"
 }
@@ -94,22 +104,27 @@ pia_profile() {
     local catalog=$1 requested=$2 token=$3 target=$4
     local id cn ip reply private public peer endpoint port server_key dns address
     local -a choices servers
-    private=$(wg genkey) || return 1
-    public=$(wg pubkey <<< "$private") || return 1
+    private=$(diagnostic_run wireguard-generate-key wg genkey) || return 1
+    public=$(diagnostic_run wireguard-derive-public-key wg pubkey <<< "$private") || return 1
     if [[ $requested == optimal ]]; then
         mapfile -t choices < <(pia_rank "$catalog")
         (("${#choices[@]}")) || return 1
     else
+        if ! jq -e --arg id "$requested" 'any(.[]; .id == $id)' <<< "$catalog" >/dev/null; then
+            diagnostic_failure provider-location-missing
+            return 1
+        fi
         choices=("$requested")
     fi
     for id in "${choices[@]:0:8}"; do
+        local diagnostic_region=$id
         while IFS=$'\t' read -r cn ip; do
             valid_hostname "$cn" && ipv4 "$ip" || continue
-            reply=$(printf '%s' "$token" | api_request "$cn" "$ip" 1337 \
+            reply=$(printf '%s' "$token" | api_request "$cn" "$ip" 1337 provider-peer-https \
                 --cacert "$lib/pia-ca.crt" --get --data-urlencode pt@- \
                 --data-urlencode "pubkey=$public" "https://$cn:1337/addKey") || continue
             local fields
-            fields=$(jq -er --arg public "$public" '
+            fields=$(diagnostic_run provider-peer-response jq -er --arg public "$public" '
                 select(.status == "OK" and .peer_pubkey == $public) |
                 [.peer_ip, .server_ip, (.server_port | tostring), .server_key,
                  (.dns_servers | map(select(type == "string" and test("^[0-9.]+$"))) | join(" "))] |
@@ -120,13 +135,13 @@ pia_profile() {
             [[ $peer == */* ]] || peer+=/32
             ipv4 "${peer%/*}" && [[ ${peer#*/} =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] &&
                 ipv4 "$endpoint" && valid_port "$port" &&
-                [[ $server_key =~ ^[a-zA-Z0-9+/]{43}=$ ]] || continue
+                [[ $server_key =~ ^[a-zA-Z0-9+/]{43}=$ ]] || { diagnostic_failure provider-peer-fields; continue; }
             dns=
             for address in "${servers[@]}"; do
                 ipv4 "$address" || continue
                 dns+=${dns:+, }$address
             done
-            [[ -n $dns ]] || continue
+            [[ -n $dns ]] || { diagnostic_failure provider-peer-dns; continue; }
             cat > "$target" <<PROFILE || return 1
 [Interface]
 PrivateKey = $private

@@ -1,4 +1,5 @@
 set -uo pipefail
+source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
 uid=$1 gid=$2 user=$3 home=$4 namespace=$5 app_iface=$6 kind=$7 app_id=$8 work=$9
 shift 9
 forward_files=$1
@@ -11,10 +12,12 @@ session_bus=unix:path=$runtime/bus
 
 if [[ ! /proc/self/ns/net -ef /run/netns/$namespace || /proc/self/ns/net -ef /proc/1/ns/net ||
     /proc/self/ns/mnt -ef /proc/1/ns/mnt ]]; then
+    diagnostic_failure app-namespace-verification
     printf 'The app process did not enter the expected network and mount namespaces.\n' >&2
     exit 1
 fi
 if [[ ! -s /etc/resolv.conf ]] || ! ip link show dev "$app_iface" >/dev/null; then
+    diagnostic_failure app-resolver-or-interface
     printf 'The app namespace has no resolver configuration or expected network interface.\n' >&2
     exit 1
 fi
@@ -22,13 +25,14 @@ fi
 if ! nft -j list chain inet walker_app output | jq -e '
     any(.nftables[].chain?; .hook == "output" and .type == "filter" and .policy == "drop")
 ' >/dev/null; then
+    diagnostic_failure app-default-drop-policy
     printf 'The app namespace is missing its default-drop firewall.\n' >&2
     exit 1
 fi
 
 # nss-resolve uses a host Unix socket. Hide it within this mount namespace.
 if [[ -d /run/systemd/resolve ]]; then
-    mount -t tmpfs -o size=4k,mode=000 tmpfs /run/systemd/resolve || exit 1
+    diagnostic_run app-hide-host-resolver mount -t tmpfs -o size=4k,mode=000 tmpfs /run/systemd/resolve || exit 1
 fi
 
 source "${BASH_SOURCE[0]%/*}/session-env.sh"
@@ -47,7 +51,7 @@ if [[ $kind == flatpak ]]; then
             temporary=$(mktemp "$work/monitor/.localtime.XXXXXXXX") || exit 1
             trap 'rm -f -- "$temporary"' EXIT
             install -m444 /etc/localtime "$temporary" && mv -fT "$temporary" "$work/monitor/localtime"
-        ) || exit 1
+        ) || { diagnostic_failure flatpak-timezone-monitor; exit 1; }
         timezone_options+=(--env=TZ=:/run/host/monitor/localtime)
     fi
     # Enter the directory first so the kernel pins the target and rejects
@@ -56,9 +60,9 @@ if [[ $kind == flatpak ]]; then
         cd -P -- "$runtime/.flatpak-helper/monitor" || exit 1
         [[ $(stat -c %u .) == "$uid" ]] || exit 1
         LIBMOUNT_FORCE_MOUNT2=always mount --no-canonicalize --bind "$work/monitor" /proc/self/cwd
-    ) || exit 1
+    ) || { diagnostic_failure flatpak-resolver-monitor-mount; exit 1; }
     mapfile -t dns < <(awk '$1 == "nameserver" { print $2 }' /etc/resolv.conf)
-    (("${#dns[@]}")) || exit 1
+    (("${#dns[@]}")) || { diagnostic_failure flatpak-resolver-empty; exit 1; }
     check='
         set -eu
         awk -F : -v iface="$1" '"'"'$1 ~ "^[[:space:]]*" iface "$" { found=1 } END { exit !found }'"'"' /proc/net/dev
@@ -98,7 +102,7 @@ else
     if [[ -x ${WALKER_VPN_LINK_OPENER:-} ]]; then
         # Some applications use the desktop opener's absolute path.
         # This bind is visible only in the app's private mount namespace.
-        mount --bind "$WALKER_VPN_LINK_OPENER" "$WALKER_VPN_DESKTOP_OPENER" || exit 1
+        diagnostic_run app-link-opener-mount mount --bind "$WALKER_VPN_LINK_OPENER" "$WALKER_VPN_DESKTOP_OPENER" || exit 1
         user_path=/run/current-system/sw/bin
         for setting in "${session[@]}"; do
             if [[ $setting == PATH=* ]]; then user_path=${setting#PATH=}; break; fi
@@ -109,7 +113,7 @@ else
         "$(command -v xdg-dbus-proxy)" "$(command -v dbus-run-session)" "$namespace" "$app_id" "$@"
 fi
 
-cd "$home" || exit 1
+diagnostic_run app-home-directory cd "$home" || exit 1
 printf 'READY\n'
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- \
     env -i HOME="$home" USER="$user" LOGNAME="$user" XDG_RUNTIME_DIR="$runtime" \

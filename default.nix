@@ -15,6 +15,12 @@ let
   } ''
     install -Dm755 ${./bin/walker-vpn} "$out/bin/walker-vpn"
     install -Dm644 ${./lib/desktop.sh} "$out/lib/desktop.sh"
+    install -Dm644 ${./lib/client-api.sh} "$out/lib/client-api.sh"
+    install -Dm644 ${./lib/diagnostics.sh} "$out/lib/diagnostics.sh"
+    install -Dm644 ${./lib/incident-report.jq} "$out/lib/incident-report.jq"
+    ${lib.optionalString cfg.walkerFrontend.enable ''
+      install -Dm644 ${./lib/walker.sh} "$out/lib/walker.sh"
+    ''}
     install -Dm644 ${./lib/desktop-entry.sh} "$out/lib/desktop-entry.sh"
     install -Dm644 ${./lib/session-env.sh} "$out/lib/session-env.sh"
     patchShebangs "$out/bin"
@@ -40,6 +46,7 @@ let
   backend = pkgs.runCommand "walker-vpn-backend" { } ''
     mkdir -p "$out"
     install -m644 ${./lib/service.sh} "$out/service.sh"
+    install -m644 ${./lib/diagnostics.sh} "$out/diagnostics.sh"
     install -m644 ${./lib/guard.sh} "$out/guard.sh"
     install -m644 ${./lib/pia.sh} "$out/pia.sh"
     install -m644 ${./lib/pia-ca.crt} "$out/pia-ca.crt"
@@ -76,6 +83,11 @@ let
     "";
 in {
   options.services.walker-vpn = {
+    walkerFrontend.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install the Walker menu and Waybar status frontend.";
+    };
     user = lib.mkOption {
       type = lib.types.strMatching "[a-z_][a-z0-9_-]*|";
       default = inferredUser;
@@ -91,10 +103,16 @@ in {
   };
 
   config = {
-    assertions = [{
-      assertion = cfg.user != "" && (config.users.users.${cfg.user}.isNormalUser or false);
-      message = "Set services.walker-vpn.user to the desktop account when it cannot be inferred.";
-    }];
+    assertions = [
+      {
+        assertion = cfg.user != "" && (config.users.users.${cfg.user}.isNormalUser or false);
+        message = "Set services.walker-vpn.user to the desktop account when it cannot be inferred.";
+      }
+      {
+        assertion = !config.networking.nftables.enable || !config.networking.nftables.flushRuleset;
+        message = "Walker VPN requires networking.nftables.flushRuleset = false so firewall reloads preserve the active kill switch and app routing rules.";
+      }
+    ];
     environment.systemPackages = [ client ] ++ lib.optional config.services.flatpak.enable
       (lib.hiPrio routedFlatpak);
     environment.extraInit = routingEnvironment;
@@ -166,9 +184,16 @@ in {
 
     systemd.services."walker-vpn@" = lib.recursiveUpdate commonService {
       description = "Walker VPN desktop request";
+      # An accepted connection can supervise an app namespace until the app exits.
+      # New connections use the updated template after systemd reloads its units.
+      restartIfChanged = false;
+      # Keep the old backend reachable through the running process for Nix GC.
+      environment.WALKER_VPN_BACKEND_ROOT = "${backend}";
+      environment.WALKER_VPN_SUPERVISOR_DIAGNOSTICS = "1";
       unitConfig.CollectMode = "inactive-or-failed";
       serviceConfig = {
         ExecStart = backendCommand;
+        ExecStopPost = "${backendCommand} app-stop";
         StandardInput = "socket";
         StandardOutput = "inherit";
         StandardError = "journal";
