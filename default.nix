@@ -15,7 +15,7 @@ let
   } ''
     install -Dm755 ${./bin/walker-vpn} "$out/bin/walker-vpn"
     install -Dm644 ${./lib/desktop.sh} "$out/lib/desktop.sh"
-    install -Dm644 ${./lib/client-api.sh} "$out/lib/client-api.sh"
+    install -Dm644 ${./lib/walker-vpn-client/client-api.sh} "$out/lib/walker-vpn-client/client-api.sh"
     install -Dm644 ${./lib/diagnostics.sh} "$out/lib/diagnostics.sh"
     install -Dm644 ${./lib/incident-report.jq} "$out/lib/incident-report.jq"
     ${lib.optionalString cfg.walkerFrontend.enable ''

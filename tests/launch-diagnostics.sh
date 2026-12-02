@@ -3,7 +3,7 @@ set -euo pipefail
 root=$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)
 source "$root/lib/desktop.sh"
 source "$root/lib/session-env.sh"
-source "$root/lib/client-api.sh"
+source "$root/lib/walker-vpn-client/client-api.sh"
 source <(sed -n '/^run_protected() {/,/^}/p' "$root/bin/walker-vpn")
 
 scratch=$(mktemp -d)

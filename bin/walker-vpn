@@ -6,7 +6,7 @@ view=/run/walker-vpn-view
 root_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/..
 source "$root_dir/lib/desktop.sh"
 source "$root_dir/lib/session-env.sh"
-source "$root_dir/lib/client-api.sh"
+source "$root_dir/lib/walker-vpn-client/client-api.sh"
 
 diagnostic_file=${XDG_STATE_HOME:-$HOME/.local/state}/walker-vpn/diagnostics.jsonl
 diagnostic_source=client

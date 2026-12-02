@@ -66,6 +66,8 @@ During a NixOS switch, existing routed apps keep their supervisors and network n
 
 ## Frontend API
 
+Walker and the CLI share the [Walker VPN client library](https://github.com/Kommynct/walker-vpn-client). This module vendors the library as a Git subtree under `lib/walker-vpn-client` so a checkout contains everything needed by the module. Maintainers can update the subtree to a reviewed library commit with `git subtree pull --prefix=lib/walker-vpn-client https://github.com/Kommynct/walker-vpn-client.git COMMIT --squash`.
+
 Call `walker-vpn api 1 <command>` as the configured desktop user. The client handles the socket protocol and the unprivileged desktop launcher policies. Both frontends use the same saved settings. The CLI prints one JSON object to stdout and returns zero on success. On failure it returns nonzero and includes a stable error code, a message and an incident ID when available.
 
 | Command | Successful `data` |
