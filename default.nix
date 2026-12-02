@@ -54,8 +54,12 @@ let
     install -m644 ${./lib/app-service.sh} "$out/app-service.sh"
     install -m644 ${./lib/app-inside.sh} "$out/app-inside.sh"
     install -m644 ${./lib/app-session.sh} "$out/app-session.sh"
+    install -m644 ${./lib/app-system-bus.sh} "$out/app-system-bus.sh"
     install -m644 ${./lib/session-env.sh} "$out/session-env.sh"
   '';
+  hasNativeSystemBusPolicy = cfg.nativeSystemBusTalk != { };
+  nativeSystemBusPolicy = pkgs.writeText "tunwisp-native-system-bus.json"
+    (builtins.toJSON cfg.nativeSystemBusTalk);
   backendPath = with pkgs; [
     bash coreutils findutils gawk getent gnugrep gnused jq iproute2 iptables nftables wireguard-tools
     openresolv systemd curl util-linux procps ripgrep dbus xdg-dbus-proxy pkgs.flatpak
@@ -108,6 +112,17 @@ in {
       defaultText = lib.literalExpression "the only normal user in wheel, when unambiguous";
       description = "Desktop account allowed to use the Tunwisp control socket.";
     };
+    nativeSystemBusTalk = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf (lib.types.strMatching
+        "[a-zA-Z_][a-zA-Z0-9_-]*(\\.[a-zA-Z_][a-zA-Z0-9_-]*)+"));
+      default = { };
+      example = { "org.kde.discover" = [ "org.freedesktop.fwupd" ]; };
+      description = ''
+        Exact host system D-Bus names that a managed native app may contact
+        through a filtered proxy. Use the desktop ID without the .desktop suffix.
+        The individual service still enforces its authorization policy.
+      '';
+    };
     # Accept existing module configurations. Forwarding no longer uses Vopono.
     voponoPackage = lib.mkOption {
       type = lib.types.package;
@@ -125,6 +140,11 @@ in {
       {
         assertion = !config.networking.nftables.enable || !config.networking.nftables.flushRuleset;
         message = "Tunwisp requires networking.nftables.flushRuleset = false so firewall reloads preserve the active kill switch and app routing rules.";
+      }
+      {
+        assertion = lib.all (id: builtins.match "[a-zA-Z0-9_][a-zA-Z0-9_.-]*" id != null
+          && !(lib.hasSuffix ".desktop" id)) (builtins.attrNames cfg.nativeSystemBusTalk);
+        message = "Tunwisp nativeSystemBusTalk requires desktop IDs without the .desktop suffix.";
       }
     ];
     environment.systemPackages = [ client ] ++ lib.optional config.services.flatpak.enable
@@ -152,7 +172,8 @@ in {
       "d /run/walker-vpn 0700 root root - -"
       "d /run/walker-vpn-view 0755 root root - -"
       "d /var/lib/walker-vpn 0700 root root - -"
-    ];
+    ] ++ lib.optional hasNativeSystemBusPolicy
+      "d /run/walker-vpn-view/system-bus 0700 root root - -";
 
     systemd.sockets.walker-vpn = {
       description = "Walker VPN desktop control";
@@ -204,6 +225,8 @@ in {
       # Keep the old backend reachable through the running process for Nix GC.
       environment.WALKER_VPN_BACKEND_ROOT = "${backend}";
       environment.WALKER_VPN_SUPERVISOR_DIAGNOSTICS = "1";
+      environment.WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY =
+        lib.mkIf hasNativeSystemBusPolicy "${nativeSystemBusPolicy}";
       unitConfig.CollectMode = "inactive-or-failed";
       serviceConfig = {
         ExecStart = backendCommand;

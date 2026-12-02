@@ -109,8 +109,24 @@ else
         done
         session+=("PATH=${WALKER_VPN_LINK_OPENER%/*}:$user_path" "BROWSER=$WALKER_VPN_LINK_OPENER")
     fi
+    dbus_proxy=$(command -v xdg-dbus-proxy)
     set -- /run/current-system/sw/bin/bash "${BASH_SOURCE[0]%/*}/app-session.sh" \
-        "$(command -v xdg-dbus-proxy)" "$(command -v dbus-run-session)" "$namespace" "$app_id" "$@"
+        "$dbus_proxy" "$(command -v dbus-run-session)" "$namespace" "$app_id" "$@"
+    if [[ -n $app_id && -n ${WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY:-} ]]; then
+        system_services=$(jq -r --arg app "$app_id" '.[$app][]?' "$WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY") ||
+            { diagnostic_failure app-system-bus-policy; exit 1; }
+        if [[ -n $system_services ]]; then
+            # The proxy socket only exists in this launch's private mount namespace.
+            system_bus_dir=/run/walker-vpn-view/system-bus
+            diagnostic_run app-system-bus-mount mount -t tmpfs \
+                -o "size=16k,mode=0700,uid=$uid,gid=$gid,nosuid,nodev,noexec" \
+                tmpfs "$system_bus_dir" || exit 1
+            mapfile -t system_names <<< "$system_services"
+            set -- /run/current-system/sw/bin/bash "${BASH_SOURCE[0]%/*}/app-system-bus.sh" \
+                "$(command -v systemd-run)" "$(command -v setpriv)" "$dbus_proxy" "$system_bus_dir" \
+                "${system_names[@]}" -- "$@"
+        fi
+    fi
 fi
 
 diagnostic_run app-home-directory cd "$home" || exit 1
