@@ -311,7 +311,7 @@ launch_app() {
     diagnostic_id=$job diagnostic_app=$app_id diagnostic_route=$mode diagnostic_region=$region
     diagnostic_kind=$app_kind
     diagnostic_run supervisor-tracking diagnostic_track_launch || :
-    printf 'Walker VPN app launch job %s\n' "$job" >&2
+    printf 'Tunwisp app launch job %s\n' "$job" >&2
     args=("${fields[@]:7:argc}")
     session=("${fields[@]:7+argc}")
     user_entry=$(getent passwd "$account") || { fail 'The desktop account could not be found.'; return; }

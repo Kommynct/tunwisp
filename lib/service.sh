@@ -226,7 +226,7 @@ ensure_host_for_app() {
     tunnel_is_up && return 0
     local wanted=optimal
     if [[ -e $run/manual-disconnect ]]; then
-        app_failure 'The host VPN was disconnected manually. Connect it from Walker VPN to start this app.'
+        app_failure 'The host VPN was disconnected manually. Connect it from Tunwisp to start this app.'
         return
     fi
     if [[ -f $run/region && -f $profile ]]; then
@@ -241,7 +241,7 @@ ensure_host_for_app() {
         connect_host "$wanted" || :
         rm -f "$run/pending-region"
     else
-        app_failure 'Save a PIA login in Walker VPN to start this app.'
+        app_failure 'Save a PIA login in Tunwisp to start this app.'
         return
     fi
     publish_status || :
@@ -406,7 +406,7 @@ else
             connect) message='Could not connect to the requested PIA location.' ;;
             disconnect) message='Could not disconnect. Use Turn off kill switch to restore access.' ;;
             refresh|locations) message='Could not load PIA locations.' ;;
-            *) message='Walker VPN action failed.' ;;
+            *) message='Tunwisp action failed.' ;;
         esac
         jq -nc --arg error "$message" --arg id "$diagnostic_id" '{$error,$id}'
     fi

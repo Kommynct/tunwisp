@@ -115,7 +115,7 @@ flatpak_command() {
                     IFS=/ read -r _ current_id current_arch current_branch <<< "$current_ref"
                     if [[ $current_id != "$candidate" || ( -n $arch && $arch != "$current_arch" ) ||
                         ( -n $branch && $branch != "$current_branch" ) ]]; then
-                        desktop_failure flatpak-deployment-mismatch 'The requested Flatpak deployment differs from the one managed by Walker VPN.'
+                        desktop_failure flatpak-deployment-mismatch 'The requested Flatpak deployment differs from the one managed by Tunwisp.'
                         return 1
                     fi
                 fi
@@ -665,7 +665,7 @@ reopen_routed_app() {
     else
         launcher=$(desktop_file "$selected") || launcher=$(desktop_file "$id") || launcher=
     fi
-    # The desktop launcher calls back into Walker VPN and needs the app lock.
+    # The desktop launcher calls back into Tunwisp and needs the app lock.
     exec {app_lock}>&- {desktop_lock}>&-
     if [[ -z $launcher ]] || ! gio launch "$launcher"; then
         desktop_failure app-reopen 'VPN routing changed, but the app could not be reopened.'
@@ -817,15 +817,15 @@ launch_desktop_protected() (
             ;;
         READY)
             diagnostic_failure launch-notified-after-ready "$code"
-            notify "The application or its connection to Walker VPN failed after network-policy setup. Run walker-vpn logs (incident $diagnostic_id)."
+            notify "The application or its connection to Tunwisp failed after network-policy setup. Run tunwisp logs (incident $diagnostic_id)."
             ;;
         RESULT-UNAVAILABLE)
             diagnostic_failure launch-notified-result-unavailable "$code"
-            notify "Walker VPN could not confirm how the application exited after network-policy setup. Run walker-vpn logs (incident $diagnostic_id)."
+            notify "Tunwisp could not confirm how the application exited after network-policy setup. Run tunwisp logs (incident $diagnostic_id)."
             ;;
         *)
             diagnostic_failure launch-notified-before-ready "$code"
-            notify "Could not launch the application with its network policy. Run walker-vpn logs (incident $diagnostic_id)."
+            notify "Could not launch the application with its network policy. Run tunwisp logs (incident $diagnostic_id)."
             ;;
     esac
     return 1

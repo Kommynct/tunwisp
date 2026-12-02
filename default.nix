@@ -106,7 +106,7 @@ in {
       type = lib.types.strMatching "[a-z_][a-z0-9_-]*|";
       default = inferredUser;
       defaultText = lib.literalExpression "the only normal user in wheel, when unambiguous";
-      description = "Desktop account allowed to use the Walker VPN control socket.";
+      description = "Desktop account allowed to use the Tunwisp control socket.";
     };
     # Accept existing module configurations. Forwarding no longer uses Vopono.
     voponoPackage = lib.mkOption {
@@ -124,7 +124,7 @@ in {
       }
       {
         assertion = !config.networking.nftables.enable || !config.networking.nftables.flushRuleset;
-        message = "Walker VPN requires networking.nftables.flushRuleset = false so firewall reloads preserve the active kill switch and app routing rules.";
+        message = "Tunwisp requires networking.nftables.flushRuleset = false so firewall reloads preserve the active kill switch and app routing rules.";
       }
     ];
     environment.systemPackages = [ client ] ++ lib.optional config.services.flatpak.enable

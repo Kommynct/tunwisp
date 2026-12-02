@@ -11,7 +11,7 @@ socket_response() {
 call() {
     local response
     response=$(socket_response "${1:-115}") ||
-        { printf 'The Walker VPN service did not respond. Run walker-vpn logs.\n' >&2; return 1; }
+        { printf 'The Tunwisp service did not respond. Run tunwisp logs.\n' >&2; return 1; }
     if jq -e 'objects | .error' <<< "$response" >/dev/null; then
         jq -r '.error + (if .id then " (incident " + .id + ")" else "" end)' <<< "$response" >&2
         return 1
@@ -64,7 +64,7 @@ client_api() {
     local diagnostic_action=invalid-api diagnostic_id= diagnostic_app= diagnostic_region= diagnostic_route=
     local desktop_feedback=stderr
     if [[ $version != 1 ]]; then
-        printf '%s\n' '{"ok":false,"error":{"code":"unsupported-version","message":"Supported Walker VPN API version is 1.","id":null}}'
+        printf '%s\n' '{"ok":false,"error":{"code":"unsupported-version","message":"Supported Tunwisp API version is 1.","id":null}}'
         return 2
     fi
     shift 2 || :
@@ -125,19 +125,19 @@ client_api() {
                 return 1
             fi
         else
-            error='The Walker VPN service did not respond.'
+            error='The Tunwisp service did not respond.'
         fi
     fi
     if [[ -n ${response:-} ]]; then
         jq -ce '{ok:true,data:.}' <<< "$response" && return 0
-        error='Walker VPN returned an invalid response.'
+        error='Tunwisp returned an invalid response.'
     fi
     case $action in
         status|locations|logs|app-list) error=${error:-"Could not read $action."} ;;
     esac
     if [[ -z ${error:-} ]]; then
         diagnostic_failure invalid-api-arguments
-        error='Invalid Walker VPN API command or arguments.'
+        error='Invalid Tunwisp API command or arguments.'
     fi
     jq -nc --arg error "$error" --arg id "$diagnostic_id" '
         {ok:false,error:{code:"client-failed",message:$error,id:(if $id == "" then null else $id end)}}'
