@@ -8,7 +8,7 @@ shift 2
 session=("${@:1:env_count}")
 shift "$env_count"
 runtime=/run/user/$uid
-session_bus=unix:path=$runtime/bus
+bus_environment=("DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus")
 
 if [[ ! /proc/self/ns/net -ef /run/netns/$namespace || /proc/self/ns/net -ef /proc/1/ns/net ||
     /proc/self/ns/mnt -ef /proc/1/ns/mnt ]]; then
@@ -41,6 +41,7 @@ if [[ -n $desktop_tzdir ]]; then session+=("TZDIR=$desktop_tzdir"); fi
 if [[ -n $desktop_tz ]]; then session+=("TZ=$desktop_tz"); fi
 
 if [[ $kind == flatpak ]]; then
+    bus_environment+=(DBUS_SYSTEM_BUS_ADDRESS=unix:path=/dev/null)
     timezone_options=(--unset-env=TZDIR)
     if [[ -n $desktop_tz ]]; then
         timezone_options+=("--env=TZ=$desktop_tz")
@@ -109,14 +110,12 @@ else
         done
         session+=("PATH=${WALKER_VPN_LINK_OPENER%/*}:$user_path" "BROWSER=$WALKER_VPN_LINK_OPENER")
     fi
-    dbus_proxy=$(command -v xdg-dbus-proxy)
-    set -- /run/current-system/sw/bin/bash "${BASH_SOURCE[0]%/*}/app-session.sh" \
-        "$dbus_proxy" "$(command -v dbus-run-session)" "$namespace" "$app_id" "$@"
     if [[ -n $app_id && -n ${WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY:-} ]]; then
         system_services=$(jq -r --arg app "$app_id" '.[$app][]?' "$WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY") ||
             { diagnostic_failure app-system-bus-policy; exit 1; }
         if [[ -n $system_services ]]; then
             # The proxy socket only exists in this launch's private mount namespace.
+            dbus_proxy=$(command -v xdg-dbus-proxy) || { diagnostic_failure app-system-bus-proxy; exit 1; }
             system_bus_dir=/run/walker-vpn-view/system-bus
             diagnostic_run app-system-bus-mount mount -t tmpfs \
                 -o "size=16k,mode=0700,uid=$uid,gid=$gid,nosuid,nodev,noexec" \
@@ -133,6 +132,5 @@ diagnostic_run app-home-directory cd "$home" || exit 1
 printf 'READY\n'
 exec setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- \
     env -i HOME="$home" USER="$user" LOGNAME="$user" XDG_RUNTIME_DIR="$runtime" \
-    DBUS_SESSION_BUS_ADDRESS="$session_bus" \
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/dev/null \
+    "${bus_environment[@]}" \
     PATH=/run/current-system/sw/bin "${session[@]}" "$@"

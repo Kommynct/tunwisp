@@ -53,7 +53,6 @@ let
     install -m644 ${./lib/pia-ca.crt} "$out/pia-ca.crt"
     install -m644 ${./lib/app-service.sh} "$out/app-service.sh"
     install -m644 ${./lib/app-inside.sh} "$out/app-inside.sh"
-    install -m644 ${./lib/app-session.sh} "$out/app-session.sh"
     install -m644 ${./lib/app-system-bus.sh} "$out/app-system-bus.sh"
     install -m644 ${./lib/session-env.sh} "$out/session-env.sh"
   '';
@@ -119,7 +118,8 @@ in {
       example = { "org.kde.discover" = [ "org.freedesktop.fwupd" ]; };
       description = ''
         Exact host system D-Bus names that a managed native app may contact
-        through a filtered proxy. Use the desktop ID without the .desktop suffix.
+        through a filtered proxy instead of the normal system bus. Use the desktop
+        ID without the .desktop suffix.
         The individual service still enforces its authorization policy.
       '';
     };

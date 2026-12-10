@@ -8,6 +8,9 @@ source <(sed -n '/^run_protected() {/,/^}/p' "$root/bin/walker-vpn")
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+view=$scratch/view
+mkdir "$view"
+printf '{"connection":"connected","kill":"on","region":"us_chicago","token":"secret-fixture-token"}\n' > "$view/status.json"
 socket=$scratch/test.sock
 python3 - "$socket" <<'PY'
 import socket
@@ -63,6 +66,7 @@ launch_desktop_protected vpn native org.example.App program >"$scratch/out"
 
 source <(sed '/^case "\${1:-}" in/,$d' "$root/lib/service.sh") "$root/lib" example
 run=$scratch
+view=$scratch/view
 diagnostic_file=$scratch/service.jsonl
 diagnostic_action=app-result
 request=$(jq -nc --arg job "$job" '{$job}')
@@ -76,9 +80,6 @@ diagnostic_namespace=wv0123456789 diagnostic_started=$EPOCHREALTIME diagnostic_s
 diagnostic_id=$job diagnostic_action=app diagnostic_backend=current-backend
 INVOCATION_ID=0123456789abcdef0123456789abcdef
 WALKER_VPN_SUPERVISOR_DIAGNOSTICS=1
-view=$scratch/view
-mkdir "$view"
-printf '{"connection":"connected","kill":"on","region":"us_chicago","token":"secret-fixture-token"}\n' > "$view/status.json"
 diagnostic_track_launch
 SERVICE_RESULT=timeout EXIT_STATUS=KILL diagnostic_finish_launch
 [[ ! -e $run/request-$INVOCATION_ID ]]

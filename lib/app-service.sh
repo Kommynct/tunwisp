@@ -335,7 +335,6 @@ launch_app() {
                     printf 'RETRY\n'
                     return 1
                 fi
-                if [[ $mode == vpn && $region == host ]]; then ensure_host_for_app || return 1; fi
                 diagnostic_run supervisor-tracking diagnostic_track_launch || :
                 diagnostic_run app-namespace-exit run_app_in_namespace || result=$?
                 diagnostic_run app-result-write tee "$run/result-$job" <<< "$result" >/dev/null || return 1
@@ -345,22 +344,19 @@ launch_app() {
             rm -f -- "$active_record" || return 1
         fi
     fi
-    if [[ -n $app_id && $mode == vpn && $region == host ]]; then ensure_host_for_app || return 1; fi
     work=$(diagnostic_run app-workdir mktemp -d "$run/app.XXXXXXXX") || return 1
     namespace="wv$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
     diagnostic_namespace=$namespace
     diagnostic_run supervisor-tracking diagnostic_track_launch || :
     trap 'diagnostic_run app-namespace-cleanup app_cleanup' EXIT
     trap 'diagnostic_failure supervisor-signal 143; exit 143' TERM HUP INT
-    if [[ $mode == direct ]] || { [[ $region == host ]] && tunnel_exists; }; then
+    if [[ $mode == direct ]] || { [[ $region == host ]] && tunnel_is_up; }; then
         diagnostic_run app-forwarded-route start_forwarded_app || return 1
-    elif [[ $region != host ]]; then
-        diagnostic_run app-dedicated-tunnel start_app_tunnel "$region" || { fail 'Could not connect to the app’s selected VPN location.'; return; }
-    elif [[ -n $app_id ]] || guard_armed || [[ -e $run/armed ]]; then
-        fail 'Connect the host VPN or select a separate VPN location for this app.'
-        return
     else
-        diagnostic_run app-dedicated-tunnel start_app_tunnel optimal || { fail 'Could not register a WireGuard peer for this app.'; return; }
+        local dedicated_region=$region
+        if [[ $dedicated_region == host ]]; then dedicated_region=optimal; fi
+        diagnostic_run app-dedicated-tunnel start_app_tunnel "$dedicated_region" ||
+            { fail 'Could not establish the app’s dedicated VPN tunnel. Check the PIA login and location.'; return; }
     fi
     if [[ $app_kind == flatpak ]]; then
         mkdir "$work/monitor" || return 1

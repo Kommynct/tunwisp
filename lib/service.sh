@@ -160,12 +160,9 @@ connect_host() {
     if diagnostic_run host-profile-install mv -f "$temp/host.conf" "$profile" &&
         diagnostic_run host-tunnel-up tunnel_up; then
         printf '%s\n' "$selected" > "$run/region"
-        if printf '%s\n' "$selected" > "$state/last-host-region.tmp"; then
-            mv -fT "$state/last-host-region.tmp" "$state/last-host-region" || :
-        fi
         touch "$profile"
         if [[ ! -e $run/preference-off ]]; then rm -f "$run/preview"; fi
-        rm -f -- "$run/retrying" "$run/manual-disconnect"
+        rm -f -- "$run/retrying"
         rm -rf -- "$temp"
         return 0
     fi
@@ -186,8 +183,7 @@ connect_host() {
 disconnect_host() {
     local code=0
     # Prevent automatic recovery before attempting to remove the tunnel.
-    touch "$run/manual-disconnect" || return 1
-    rm -f "$run/region" "$run/retrying"
+    rm -f "$run/region" "$run/retrying" || return 1
     if diagnostic_run host-tunnel-down tunnel_down; then
         rm -f "$profile" && guard_peer '' || code=1
     else
@@ -218,34 +214,6 @@ recover() {
     touch "$run/retrying"
     diagnostic_failure "$reason" 1 "Attempting tunnel recovery."
     diagnostic_run recovery-tunnel-down tunnel_down && diagnostic_run recovery-tunnel-up tunnel_up
-}
-
-# Runs with the manager lock held. A desktop launch can restore the host
-# policy after a cold boot, without silently switching to a dedicated tunnel.
-ensure_host_for_app() {
-    tunnel_is_up && return 0
-    local wanted=optimal
-    if [[ -e $run/manual-disconnect ]]; then
-        app_failure 'The host VPN was disconnected manually. Connect it from Tunwisp to start this app.'
-        return
-    fi
-    if [[ -f $run/region && -f $profile ]]; then
-        recover || :
-    elif [[ -s $state/pia-login.cred ]]; then
-        if [[ -r $state/last-host-region ]]; then
-            IFS= read -r wanted < "$state/last-host-region" || wanted=optimal
-            valid_region "$wanted" || wanted=optimal
-        fi
-        printf '%s\n' "$wanted" > "$run/pending-region" || return 1
-        publish_status || :
-        connect_host "$wanted" || :
-        rm -f "$run/pending-region"
-    else
-        app_failure 'Save a PIA login in Tunwisp to start this app.'
-        return
-    fi
-    publish_status || :
-    tunnel_is_up || app_failure 'Could not restore the host VPN for this app. Check the VPN location and PIA login.'
 }
 
 maintain() {
