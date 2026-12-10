@@ -27,6 +27,59 @@ fail() {
 view=/run/walker-vpn-view
 catalog_file=$state/catalog.json
 
+startup_mode() {
+    local mode=off
+    if [[ -f $state/startup-mode ]]; then mode=$(< "$state/startup-mode"); fi
+    case $mode in
+        remember|on) printf '%s\n' "$mode" ;;
+        *) printf 'off\n' ;;
+    esac
+}
+
+save_startup_state() {
+    local name=$1 value=$2 temp
+    temp=$(mktemp "$state/.startup.XXXXXXXX") || return 1
+    if printf '%s\n' "$value" > "$temp" && mv -fT -- "$temp" "$state/$name"; then
+        return 0
+    fi
+    rm -f -- "$temp"
+    return 1
+}
+
+startup_connect() {
+    local mode region=off code=0
+    [[ ! -e $run/startup-done ]] || return 0
+    if [[ -f $run/region || ! -f $state/pia-login.cred ]]; then
+        touch "$run/startup-done"
+        return
+    fi
+    mode=$(startup_mode)
+    if [[ -f $state/startup-region ]]; then region=$(< "$state/startup-region"); fi
+    if [[ $region == off || $region == '' ]] || ! valid_region "$region"; then
+        region=optimal
+        if [[ $mode == remember ]]; then mode=off; fi
+    fi
+    if [[ $mode == off ]]; then
+        touch "$run/startup-done"
+        return
+    fi
+    if [[ -f $run/startup-attempt ]]; then
+        (( EPOCHSECONDS - $(stat -c %Y "$run/startup-attempt") >= 30 )) || return 0
+    fi
+    touch "$run/startup-attempt" || return 1
+    diagnostic_run firewall-initialize guard_init || return 1
+    printf '%s\n' "$region" > "$run/pending-region" || return 1
+    publish_status || :
+    diagnostic_run startup-connect connect_host "$region" || code=$?
+    rm -f "$run/pending-region"
+    if (( code == 0 )); then
+        touch "$run/startup-done" &&
+            save_startup_state startup-region "$(< "$run/region")"
+    else
+        return "$code"
+    fi
+}
+
 status() {
     local connection=disconnected kill region= last now has_login=false
     [[ -f $state/pia-login.cred ]] && has_login=true
@@ -48,7 +101,7 @@ status() {
         fi
     fi
     jq -nc --arg connection "$connection" --arg kill "$kill" --arg region "$region" \
-        --argjson login "$has_login" '{$connection,$kill,$region,$login}'
+        --argjson login "$has_login" --arg startup "$(startup_mode)" '{$connection,$kill,$region,$login,$startup}'
 }
 
 publish_view() {
@@ -233,7 +286,7 @@ maintain() {
     if [[ -f $run/preview ]] && (( EPOCHSECONDS >= $(< "$run/preview") )); then
         diagnostic_run kill-switch-off guard_set off || return 1
     fi
-    if ! recover; then
+    if ! startup_connect || ! recover; then
         publish_status || :
         return 1
     fi
@@ -269,11 +322,11 @@ control_action() {
             return
             ;;
         app) launch_app; return ;;
-        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview) ;;
+        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set) ;;
         *) fail 'Unknown VPN action.'; return ;;
     esac
     diagnostic_run manager-lock acquire || { fail 'The VPN service is busy.'; return; }
-    if [[ $command != forget && $command != kill-off ]] && ! diagnostic_run firewall-initialize guard_init; then
+    if [[ $command != forget && $command != kill-off && $command != startup-set ]] && ! diagnostic_run firewall-initialize guard_init; then
         fail 'The VPN firewall could not be initialized.'
         return
     fi
@@ -291,9 +344,20 @@ control_action() {
             cat "$view/locations.json"
             return
             ;;
+        startup-set)
+            selection=$(jq -er '.mode | strings' <<< "$request") || return 1
+            case $selection in off|on|remember) ;; *) return 1 ;; esac
+            # Record the current session when adopting the feature on an already running host.
+            if [[ ! -e $state/startup-region && -f $run/region ]]; then
+                save_startup_state startup-region "$(< "$run/region")" || return 1
+            fi
+            save_startup_state startup-mode "$selection" || return 1
+            touch "$run/startup-done" || return 1
+            ;;
         connect)
             selection=$(jq -er '.region | strings' <<< "$request") && valid_region "$selection" ||
                 { fail 'The location ID is invalid.'; return; }
+            touch "$run/startup-done" || return 1
             diagnostic_region=$selection
             diagnostic_run pending-region-write tee "$run/pending-region" <<< "$selection" >/dev/null || return 1
             publish_status || :
@@ -305,8 +369,12 @@ control_action() {
                 fail 'Could not connect to the requested PIA location.'
                 return
             fi
+            save_startup_state startup-region "$(< "$run/region")" || return 1
             ;;
-        disconnect) disconnect_host || { fail 'Could not disconnect. Use Turn off kill switch to restore access.'; return; } ;;
+        disconnect)
+            touch "$run/startup-done" && save_startup_state startup-region off || return 1
+            disconnect_host || { fail 'Could not disconnect. Use Turn off kill switch to restore access.'; return; }
+            ;;
         kill-on)
             diagnostic_run kill-switch-on guard_set on || return 1
             rm -f "$run/preview" "$run/preference-off" || return 1
@@ -328,6 +396,7 @@ control_action() {
 }
 
 emergency_open() {
+    touch "$run/startup-done" || return 1
     if nft list table inet walkervpn >/dev/null 2>&1; then
         diagnostic_run kill-switch-off guard_set off || return 1
     else
@@ -354,7 +423,7 @@ IFS= read -r -n 32769 -t 7 request || exit 1
 if (( ${#request} > 32768 )); then exit 1; fi
 action=$(jq -er '.action | strings' <<< "$request" 2>/dev/null) || exit 1
 case $action in
-    status|locations|diagnostics|app|app-result|login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview)
+    status|locations|diagnostics|app|app-result|login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set)
         diagnostic_action=$action ;;
     *) action=unknown; diagnostic_action=unknown ;;
 esac

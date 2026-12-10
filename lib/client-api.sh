@@ -70,7 +70,7 @@ client_api() {
     shift 2 || :
     case $action in
         version|status|locations|logs|app-list) ;;
-        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|app-set)
+        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set|app-set)
             diagnostic_action=$action
             diagnostic_id=$(< /proc/sys/kernel/random/uuid)
             ;;
@@ -97,6 +97,11 @@ client_api() {
                     esac
                 fi
             fi
+            ;;
+        startup-set:1)
+            case $1 in
+                off|on|remember) payload=$(jq -nc --arg action "$action" --arg mode "$1" '{$action,$mode}') ;;
+            esac
             ;;
         connect:1)
             if [[ $1 =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then

@@ -14,7 +14,7 @@ Existing installations can replace the old Walker VPN module with Tunwisp. Tunwi
 
 **Connect to VPN…** or **Change VPN location…** searches the PIA locations. **Optimal** ranks reachable locations by TLS connection time. A connection attempt arms the system kill switch by default and leaves it armed if the connection fails. An explicit **Turn off kill switch** keeps automatic arming off for the rest of the boot. You can turn it back on from the menu.
 
-**Disconnect and restore regular internet** stops recovery, tears down the host tunnel and opens the kill switch. A dropped tunnel keeps the armed policy in place and triggers recovery through the timer. If a location stays unavailable, select a different one. The kill switch and the active tunnel reset on reboot. The saved login remains available.
+**Disconnect and restore regular internet** stops recovery, tears down the host tunnel and opens the kill switch. A dropped tunnel keeps the armed policy in place and triggers recovery through the timer. If a location stays unavailable, select a different one. The saved login remains available across reboots. The host VPN starts off by default. Set the next-boot policy with `tunwisp api 1 startup-set off|on|remember` (choose one value). Remember resumes the last successful location unless you disconnected. On connects with the saved login and uses Optimal when no connected state was saved. An automatically started connection uses the normal kill switch and retries if the provider is unavailable.
 
 To reopen networking immediately, use **Turn off kill switch** or run this in Fish:
 
