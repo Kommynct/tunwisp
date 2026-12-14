@@ -28,7 +28,8 @@ unrouted_path() {
     local -a paths
     IFS=: read -ra paths <<< "$PATH"
     for directory in "${paths[@]}"; do
-        [[ -n $directory && $directory != "$command_dir" ]] || continue
+        [[ -n $directory && $directory != "$command_dir" &&
+            $directory != "${TUNWISP_CHILD_PATH:-}" ]] || continue
         result+="${result:+:}$directory"
     done
     printf '%s\n' "$result"
@@ -863,6 +864,10 @@ desktop_launch() (
     kind=$(< "$record/kind")
     mode=$(< "$record/mode")
     diagnostic_kind=$kind diagnostic_route=$mode
+    if [[ -n ${required_kind:-} && $kind != "$required_kind" ]]; then
+        desktop_failure app-kind-mismatch 'This child launch requires a saved native application policy.'
+        return 1
+    fi
     if [[ -n ${required_mode:-} && $mode != "$required_mode" ]]; then
         desktop_failure app-route-mismatch 'This launch requires the app’s VPN-only policy.'
         return 1

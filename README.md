@@ -89,3 +89,33 @@ The [security model](SECURITY.md) describes the routing guarantees and trust bou
 ## Bash frontend integration
 
 Source `lib/frontend.sh` from the directory returned by `tunwisp frontend-library` to use the shared client and desktop policy helpers. `client_api 1 …` returns the JSON envelope and `frontend_request …` returns the data or prints an error with its incident ID. An interactive Bash frontend can supply a `choose` function to confirm a close-and-reopen when changing app policy. Other languages can call `tunwisp api 1` directly.
+
+### Native applications that launch other managed apps
+
+Use the NixOS option `services.tunwisp.managedNativeChildren` when a routed native
+app needs to launch another native app under the child's saved policy. The
+parent and child each need a saved Tunwisp policy. The parent key is its desktop
+ID without `.desktop`, and each entry gives a command name, the child's desktop
+ID, and the exact Nix store executable. For example:
+
+```nix
+services.tunwisp.managedNativeChildren.syncplay.mpv = {
+  desktopId = "mpv.desktop";
+  executable = lib.getExe pkgs.mpv;
+};
+```
+
+Restart the parent after adding or changing a mapping. It gets a command
+shim on its PATH and a private bind mount over the configured executable.
+Absolute paths and profile symlinks that resolve to that same store file work
+within the parent's mount namespace. The child launches through Tunwisp's
+ordinary policy and namespace checks. The relay preserves standard files,
+pipes and Unix sockets, the working directory, and the exit status. The usual session
+environment allowlist applies. When the caller disappears, the relay stops the
+child's process group. A separately launched instance keeps its own lifetime.
+
+Copies, other versions or wrappers that reach an unmapped store file, launches
+through an already-open executable descriptor outside the parent's mount
+namespace, and commands started by host services do not go through this shim.
+Flatpak and arbitrary inherited file descriptors are outside this mechanism.
+An app with its own startup deadline can still time out if network setup is slow.

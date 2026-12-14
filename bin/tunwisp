@@ -110,6 +110,22 @@ case "${1:-menu}" in
         shift 3
         run_protected "$mode" native '' "$@"
         ;;
+    native-child)
+        shift
+        [[ $# -ge 4 && -n ${TUNWISP_CHILD_WORKER:-} ]] || exit 2
+        child_id=$1 child_socket=$2 child_pid=$3 child_executable=$4
+        [[ $child_socket =~ ^/run/user/$UID/tunwisp-child-[0-9a-f]{24}$ &&
+            $child_pid =~ ^[1-9][0-9]*$ && $child_executable == /nix/store/* ]] || exit 2
+        shift 4
+        diagnostic_origin=child
+        diagnostic_action=desktop-launch
+        diagnostic_id=$(< /proc/sys/kernel/random/uuid)
+        diagnostic_app=$child_id
+        desktop_feedback=stderr
+        required_kind=native
+        desktop_launch "$child_id" -- "${TUNWISP_CHILD_WORKER%%:*}" "${TUNWISP_CHILD_WORKER#*:}" \
+            worker "$child_socket" "$child_pid" "$child_executable" "$@"
+        ;;
     desktop|require-vpn|autostart)
         required_mode=
         diagnostic_origin=$1

@@ -100,16 +100,27 @@ if [[ $kind == flatpak ]]; then
     set -- "${WALKER_VPN_FLATPAK:-flatpak}" run --share=network --nosocket=session-bus --nosocket=system-bus \
         --talk-name=org.kde.StatusNotifierWatcher --no-talk-name=org.freedesktop.Flatpak "${timezone_options[@]}" "$@"
 else
+    user_path=/run/current-system/sw/bin
+    for setting in "${session[@]}"; do
+        if [[ $setting == PATH=* ]]; then user_path=${setting#PATH=}; fi
+    done
+    if [[ -n $app_id && -n ${TUNWISP_NATIVE_CHILD_POLICY:-} ]]; then
+        source "${BASH_SOURCE[0]%/*}/child-mounts.sh"
+        child_path=
+        diagnostic_run app-native-child-mounts mount_native_children "$app_id" || exit 1
+        if [[ -n $child_path ]]; then
+            user_path="$child_path:$user_path"
+            session+=("TUNWISP_CHILD_PATH=$child_path")
+        fi
+    fi
     if [[ -x ${WALKER_VPN_LINK_OPENER:-} ]]; then
         # Some applications use the desktop opener's absolute path.
         # This bind is visible only in the app's private mount namespace.
         diagnostic_run app-link-opener-mount mount --bind "$WALKER_VPN_LINK_OPENER" "$WALKER_VPN_DESKTOP_OPENER" || exit 1
-        user_path=/run/current-system/sw/bin
-        for setting in "${session[@]}"; do
-            if [[ $setting == PATH=* ]]; then user_path=${setting#PATH=}; break; fi
-        done
-        session+=("PATH=${WALKER_VPN_LINK_OPENER%/*}:$user_path" "BROWSER=$WALKER_VPN_LINK_OPENER")
+        user_path="${WALKER_VPN_LINK_OPENER%/*}:$user_path"
+        session+=("BROWSER=$WALKER_VPN_LINK_OPENER")
     fi
+    session+=("PATH=$user_path")
     if [[ -n $app_id && -n ${WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY:-} ]]; then
         system_services=$(jq -r --arg app "$app_id" '.[$app][]?' "$WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY") ||
             { diagnostic_failure app-system-bus-policy; exit 1; }

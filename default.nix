@@ -10,6 +10,25 @@ let
   linkOpener = pkgs.writeShellScriptBin "xdg-open" ''
     exec ${linkHandler} client ${unwrappedOpener}/bin/xdg-open ${lib.getExe' pkgs.socat "socat"} "$@"
   '';
+  childLauncher = pkgs.writeText "tunwisp-child-launch.py" (builtins.readFile ./lib/child-launch.py);
+  nativeChildren = lib.mapAttrs (_: children:
+    let
+      shims = lib.mapAttrs (command: child: pkgs.writeShellScriptBin command ''
+        exec ${lib.getExe pkgs.python3} ${childLauncher} caller ${client}/bin/tunwisp \
+          ${lib.escapeShellArg child.desktopId} ${lib.escapeShellArg child.executable} "$@"
+      '') children;
+      path = pkgs.linkFarm "tunwisp-child-commands" (lib.mapAttrsToList (command: shim: {
+        name = command;
+        path = lib.getExe' shim command;
+      }) shims);
+    in {
+      inherit path;
+      targets = lib.mapAttrsToList (command: child: {
+        target = child.executable;
+        shim = lib.getExe' shims.${command} command;
+      }) children;
+    }) cfg.managedNativeChildren;
+  nativeChildPolicy = pkgs.writeText "tunwisp-managed-native-children.json" (builtins.toJSON nativeChildren);
   clientPath = lib.makeBinPath (with pkgs; [
     coreutils gawk jq socat util-linux ripgrep procps libnotify glib desktop-file-utils inotify-tools systemd
   ]);
@@ -27,6 +46,7 @@ let
     install -Dm644 ${./lib/session-env.sh} "$out/lib/session-env.sh"
     patchShebangs "$out/bin"
     wrapProgram "$out/bin/tunwisp" --prefix PATH : ${clientPath} \
+      --set TUNWISP_CHILD_WORKER "${lib.getExe pkgs.python3}:${childLauncher}" \
       --set WALKER_VPN_FLATPAK ${lib.getExe pkgs.flatpak}
   '';
   routedFlatpak = pkgs.writeShellScriptBin "flatpak" ''
@@ -52,6 +72,7 @@ let
     install -m644 ${./lib/pia.sh} "$out/pia.sh"
     install -m644 ${./lib/pia-ca.crt} "$out/pia-ca.crt"
     install -m644 ${./lib/app-service.sh} "$out/app-service.sh"
+    install -m644 ${./lib/child-mounts.sh} "$out/child-mounts.sh"
     install -m644 ${./lib/app-inside.sh} "$out/app-inside.sh"
     install -m644 ${./lib/app-system-bus.sh} "$out/app-system-bus.sh"
     install -m644 ${./lib/session-env.sh} "$out/session-env.sh"
@@ -123,6 +144,29 @@ in {
         The individual service still enforces its authorization policy.
       '';
     };
+    managedNativeChildren = lib.mkOption {
+      default = { };
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.submodule {
+        options = {
+          desktopId = lib.mkOption {
+            type = lib.types.strMatching "[A-Za-z0-9_][A-Za-z0-9_.-]{0,191}[.]desktop";
+            description = "Native child desktop ID whose saved routing policy applies.";
+          };
+          executable = lib.mkOption {
+            type = lib.types.strMatching "/nix/store/[A-Za-z0-9_+./?=-]+";
+            description = "Absolute Nix store path to the native child's executable.";
+          };
+        };
+      }));
+      example = lib.literalExpression ''
+        { parent = { child = { desktopId = "child.desktop"; executable = lib.getExe pkgs.example; }; }; }
+      '';
+      description = ''
+        Per-parent child launchers. Keys are native parent desktop IDs without
+        the .desktop suffix, then command names. Each command gets a PATH
+        launcher and a private bind over its configured store executable.
+      '';
+    };
     # Accept existing module configurations. Forwarding no longer uses Vopono.
     voponoPackage = lib.mkOption {
       type = lib.types.package;
@@ -133,6 +177,17 @@ in {
 
   config = {
     assertions = [
+      {
+        assertion = lib.all (parent:
+          builtins.match "[A-Za-z0-9_][A-Za-z0-9_.-]{0,190}" parent != null
+          && !(lib.hasSuffix ".desktop" parent)
+          && lib.all (command:
+            builtins.match "[A-Za-z0-9_][A-Za-z0-9_.+-]{0,150}" command != null
+            && cfg.managedNativeChildren.${parent}.${command}.desktopId != "${parent}.desktop"
+          ) (builtins.attrNames cfg.managedNativeChildren.${parent})
+        ) (builtins.attrNames cfg.managedNativeChildren);
+        message = "Tunwisp managedNativeChildren requires native parent IDs without .desktop, simple command names, and a distinct child desktop ID.";
+      }
       {
         assertion = cfg.user != "" && (config.users.users.${cfg.user}.isNormalUser or false);
         message = "Set services.tunwisp.user to the desktop account when it cannot be inferred.";
@@ -227,6 +282,10 @@ in {
       environment.WALKER_VPN_SUPERVISOR_DIAGNOSTICS = "1";
       environment.WALKER_VPN_NATIVE_SYSTEM_BUS_POLICY =
         lib.mkIf hasNativeSystemBusPolicy "${nativeSystemBusPolicy}";
+      environment.TUNWISP_NATIVE_CHILD_POLICY =
+        lib.mkIf (cfg.managedNativeChildren != { }) "${nativeChildPolicy}";
+      environment.TUNWISP_CHILD_PROTECTED_PATH =
+        lib.mkIf (cfg.managedNativeChildren != { }) (lib.makeBinPath backendPath);
       unitConfig.CollectMode = "inactive-or-failed";
       serviceConfig = {
         ExecStart = backendCommand;
