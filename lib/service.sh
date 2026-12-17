@@ -46,6 +46,18 @@ save_startup_state() {
     return 1
 }
 
+# Provider traffic uses the main table, even while the host uses WireGuard.
+uplink_ready() {
+    ip -j -4 route show table main default |
+        jq -e 'any(.[]; .dev != null and ((.flags // []) | index("linkdown") == null))' >/dev/null
+}
+
+arm_host_guard() {
+    if [[ ! -e $run/preference-off ]] && ! guard_armed; then
+        diagnostic_run host-arm-kill-switch guard_set on || return 1
+    fi
+}
+
 startup_connect() {
     local mode region=off code=0
     [[ ! -e $run/startup-done ]] || return 0
@@ -66,8 +78,11 @@ startup_connect() {
     if [[ -f $run/startup-attempt ]]; then
         (( EPOCHSECONDS - $(stat -c %Y "$run/startup-attempt") >= 30 )) || return 0
     fi
-    touch "$run/startup-attempt" || return 1
     diagnostic_run firewall-initialize guard_init || return 1
+    arm_host_guard || return 1
+    # A boot without carrier is not a failed login. Retry on the next tick.
+    uplink_ready || return 0
+    touch "$run/startup-attempt" || return 1
     printf '%s\n' "$region" > "$run/pending-region" || return 1
     publish_status || :
     diagnostic_run startup-connect connect_host "$region" || code=$?
@@ -184,7 +199,7 @@ build_profile() {
     local region=$1 output=$2 catalog token
     [[ -f $state/pia-login.cred ]] || { diagnostic_failure credential-missing; return 1; }
     catalog=$(get_catalog) && token=$(saved_token) || return 1
-    if ! diagnostic_run provider-wireguard-profile pia_profile "$catalog" "$region" "$token" "$output"; then
+    if ! diagnostic_run provider-wireguard-profile pia_profile "$catalog" "$region" "$token" "$output" "${3:-}"; then
         rm -f "$run/pia-token"
         return 1
     fi
@@ -194,10 +209,8 @@ connect_host() {
     local wanted=$1 temp selected saved=0 diagnostic_region=$1
     temp=$(diagnostic_run host-connect-workdir mktemp -d "$run/connect.XXXXXXXX") || return 1
     # Arm before provider requests and remain fail-closed on failure.
-    if [[ ! -e $run/preference-off ]] && ! guard_armed; then
-        diagnostic_run host-arm-kill-switch guard_set on || { rm -rf -- "$temp"; return 1; }
-    fi
-    if ! selected=$(build_profile "$wanted" "$temp/provider.conf") ||
+    arm_host_guard || { rm -rf -- "$temp"; return 1; }
+    if ! selected=$(build_profile "$wanted" "$temp/provider.conf" "${2:-}") ||
         ! diagnostic_run host-profile-prepare make_host_profile "$temp/provider.conf" "$temp/host.conf"; then
         rm -rf -- "$temp"
         return 1
@@ -256,7 +269,7 @@ recover() {
     if tunnel_is_up; then
         last=$(latest_handshake) || last=
         if [[ $last =~ ^[1-9][0-9]*$ ]] && (( now - last < 180 )); then
-            rm -f "$run/retrying"
+            rm -f "$run/retrying" "$run/rekey-attempt"
             return 0
         fi
         (( now - $(stat -c %Y "$profile") >= 35 )) || return 0
@@ -265,7 +278,20 @@ recover() {
     if [[ -f $run/retrying ]]; then
         (( now - $(stat -c %Y "$run/retrying") >= 30 )) || return 0
     fi
-    touch "$run/retrying"
+    uplink_ready || return 0
+    # Restart once locally. If that fails, renew the peer in the same region.
+    # Keep the old profile until the replacement has been provisioned.
+    if [[ -f $run/retrying && -n $diagnostic_region && $diagnostic_region != optimal &&
+          -f $state/pia-login.cred ]] &&
+        { [[ ! -e $run/rekey-attempt ]] || (( now - $(stat -c %Y "$run/rekey-attempt") >= 300 )); }; then
+        local previous
+        previous=$(awk '$1 == "Endpoint" {split($3,a,":"); print a[1]; exit}' "$profile")
+        touch "$run/rekey-attempt" "$run/retrying" || return 1
+        if diagnostic_run recovery-renew-profile connect_host "$diagnostic_region" "$previous"; then
+            return 0
+        fi
+    fi
+    touch "$run/retrying" || return 1
     diagnostic_failure "$reason" 1 "Attempting tunnel recovery."
     diagnostic_run recovery-tunnel-down tunnel_down && diagnostic_run recovery-tunnel-up tunnel_up
 }

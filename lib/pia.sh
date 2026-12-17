@@ -157,8 +157,8 @@ PersistentKeepalive = 25
 PROFILE
             printf '%s\n' "$id"
             return 0
-        done < <(jq -r --arg id "$id" '.[] | select(.id == $id) |
-            .servers.wg[:3][] | [.cn,.ip] | @tsv' <<< "$catalog")
+        done < <(jq -r --arg id "$id" --arg previous "${5:-}" '.[] | select(.id == $id) |
+            .servers.wg | sort_by(.ip == $previous) | .[:3][] | [.cn,.ip] | @tsv' <<< "$catalog")
     done
     return 1
 }
