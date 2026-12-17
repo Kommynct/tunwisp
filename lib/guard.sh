@@ -1,5 +1,6 @@
 source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
 
+source "${BASH_SOURCE[0]%/*}/service-bridges.sh"
 run=/run/walker-vpn
 state=/var/lib/walker-vpn
 iface=walkvpn0
@@ -52,6 +53,13 @@ table inet walkervpn {
     set app_peers { type inet_service . ipv4_addr . inet_service; }
     set direct { type iface_index . iface_index; }
 
+    set service_links { type iface_index . iface_index; flags timeout; timeout 45s; }
+    set service_bridges { type iface_index; flags timeout; timeout 45s; }
+    chain service_route { type filter hook prerouting priority -90; policy accept; }
+    chain service_local { type route hook output priority -145; policy accept; }
+    chain service_dns { type nat hook prerouting priority -101; policy accept; }
+    chain service_output {}
+    chain service_forward {}
     chain api_route {
         type route hook output priority -155; policy accept;
         meta skuid $api_uid ip daddr . tcp dport @bootstrap meta mark set $bootstrap_mark
@@ -84,6 +92,7 @@ table inet walkervpn {
     }
 
     chain block_output {
+        jump service_output
         oifname { "lo", "$iface" } accept
         meta mark $wgmark udp sport . ip daddr . udp dport @host_peer accept
         meta mark $wgmark udp sport . ip daddr . udp dport @app_peers accept
@@ -92,6 +101,7 @@ table inet walkervpn {
     }
 
     chain block_forward {
+        jump service_forward
         meta nfproto ipv4 meta iif . meta oif @direct accept
         meta nfproto ipv4 ct state established,related meta oif . meta iif @direct accept
         oifname "$iface" accept
@@ -117,6 +127,7 @@ RULES
         done
         guard_app_peers || return 1
     fi
+    sync_service_bridges || return 1
     rules=$(ip -j -4 rule show) || return 1
     # Select the uplink source address at socket connect time. The nftables
     # route hook marks the approved connection for return-path filtering.
@@ -179,14 +190,14 @@ guard_check() {
         def armed:
             (rules("output") | length == 2 and .[1] == [{"jump":{"target":"block_output"}}]) and
             rules("forward") == [[{"jump":{"target":"block_forward"}}]];
-        ([entries("set")[].name] | sort) == ["app_peers","bootstrap","direct","host_peer"] and
+        ([entries("set")[].name] | sort) == ["app_peers","bootstrap","direct","host_peer","service_bridges","service_links"] and
         base("output"; "filter"; "output"; -10) and base("forward"; "filter"; "forward"; -10) and
         base("api_route"; "route"; "output"; -155) and
         base("remember_transport"; "filter"; "postrouting"; -151) and
         base("restore_transport"; "filter"; "prerouting"; -151) and
         (rules("api_route") | length == 1) and (rules("remember_transport") | length == 3) and
         (rules("restore_transport") | length == 1) and blocking("api_only"; 2) and
-        blocking("block_output"; 5) and blocking("block_forward"; 5) and
+        blocking("block_output"; 6) and blocking("block_forward"; 6) and
         rules("output")[0][-1] == {"jump":{"target":"api_only"}} and
         (armed or ($wanted == "either" and
             (rules("output") | length == 1) and (rules("forward") | length == 0)))
@@ -204,6 +215,7 @@ guard_status() {
 
 guard_set() {
     local api_uid redirects=
+    if [[ $1 == on ]]; then sync_service_bridges on || return 1; fi
     api_uid=$(diagnostic_run api-service-account id -u walker-vpn-api) || return 1
     if [[ $1 == on ]]; then
         redirects=$'add rule inet walkervpn output jump block_output\nadd rule inet walkervpn forward jump block_forward'
@@ -214,7 +226,12 @@ flush chain inet walkervpn forward
 add rule inet walkervpn output meta skuid $api_uid jump api_only
 $redirects
 RULES
-    if [[ $1 == on ]]; then touch "$run/armed"; else rm -f "$run/armed" "$run/preview"; fi
+    if [[ $1 == on ]]; then
+        touch "$run/armed"
+    else
+        rm -f "$run/armed" "$run/preview" || return 1
+        sync_service_bridges off || :
+    fi
 }
 
 guard_peer() {
@@ -285,6 +302,7 @@ tunnel_up() {
             return 1
         fi
     done
+    sync_service_bridges on || return 1
     diagnostic_run wg-quick-up wg-quick up "$profile" >&2 || return 1
     if ! diagnostic_run host-peer-firewall guard_peer "$endpoint" ||
         ! diagnostic_run host-interface-forwarding sysctl -qw "net/ipv4/conf/$iface/forwarding=1" ||

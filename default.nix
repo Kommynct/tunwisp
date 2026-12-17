@@ -30,7 +30,7 @@ let
     }) cfg.managedNativeChildren;
   nativeChildPolicy = pkgs.writeText "tunwisp-managed-native-children.json" (builtins.toJSON nativeChildren);
   clientPath = lib.makeBinPath (with pkgs; [
-    coreutils gawk jq socat util-linux ripgrep procps libnotify glib desktop-file-utils inotify-tools systemd
+    coreutils gawk jq socat util-linux ripgrep procps libnotify glib desktop-file-utils inotify-tools systemd python3
   ]);
   client = pkgs.runCommand "tunwisp-client" {
     nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -40,6 +40,7 @@ let
     install -Dm644 ${./lib/desktop.sh} "$out/lib/desktop.sh"
     install -Dm644 ${./lib/frontend.sh} "$out/lib/frontend.sh"
     install -Dm644 ${./lib/client-api.sh} "$out/lib/client-api.sh"
+    install -Dm644 ${./lib/status-watch.py} "$out/lib/status-watch.py"
     install -Dm644 ${./lib/diagnostics.sh} "$out/lib/diagnostics.sh"
     install -Dm644 ${./lib/incident-report.jq} "$out/lib/incident-report.jq"
     install -Dm644 ${./lib/desktop-entry.sh} "$out/lib/desktop-entry.sh"
@@ -69,6 +70,8 @@ let
     install -m644 ${./lib/service.sh} "$out/service.sh"
     install -m644 ${./lib/diagnostics.sh} "$out/diagnostics.sh"
     install -m644 ${./lib/guard.sh} "$out/guard.sh"
+    install -m644 ${./lib/unit-routes.py} "$out/unit-routes.py"
+    install -m644 ${./lib/service-bridges.sh} "$out/service-bridges.sh"
     install -m644 ${./lib/pia.sh} "$out/pia.sh"
     install -m644 ${./lib/pia-ca.crt} "$out/pia-ca.crt"
     install -m644 ${./lib/app-service.sh} "$out/app-service.sh"
@@ -81,7 +84,7 @@ let
   nativeSystemBusPolicy = pkgs.writeText "tunwisp-native-system-bus.json"
     (builtins.toJSON cfg.nativeSystemBusTalk);
   backendPath = with pkgs; [
-    bash coreutils findutils gawk getent gnugrep gnused jq iproute2 iptables nftables wireguard-tools
+    python3 bash coreutils findutils gawk getent gnugrep gnused jq iproute2 iptables nftables wireguard-tools
     openresolv systemd curl util-linux procps ripgrep dbus xdg-dbus-proxy pkgs.flatpak
   ];
   backendCommand = "${pkgs.bash}/bin/bash ${backend}/service.sh ${backend} ${cfg.user}";
@@ -293,6 +296,19 @@ in {
         StandardInput = "socket";
         StandardOutput = "inherit";
         StandardError = "journal";
+      };
+    };
+
+    systemd.services.walker-vpn-routes = lib.recursiveUpdate commonService {
+      description = "Load Tunwisp system service routes";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "local-fs.target" "systemd-tmpfiles-setup.service" "nftables.service" ];
+      before = [ "walker-vpn-maintain.service" ];
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${backendCommand} routes-boot";
       };
     };
 

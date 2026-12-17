@@ -213,6 +213,7 @@ connect_host() {
     if diagnostic_run host-profile-install mv -f "$temp/host.conf" "$profile" &&
         diagnostic_run host-tunnel-up tunnel_up; then
         printf '%s\n' "$selected" > "$run/region"
+        if [[ -f $state/service-routes.json ]]; then sync_service_bridges || return 1; fi
         touch "$profile"
         if [[ ! -e $run/preference-off ]]; then rm -f "$run/preview"; fi
         rm -f -- "$run/retrying"
@@ -276,7 +277,7 @@ maintain() {
     flock -n "$lock" || return 0
     rm -f "$run/pending-region"
     if compgen -G "$run/app-peer-wv*" >/dev/null; then app_peers=true; fi
-    if [[ -e $run/armed || -f $run/region || $app_peers == true ]]; then
+    if [[ -e $run/armed || -f $run/region || $app_peers == true || -f $state/service-routes.json ]]; then
         if ! diagnostic_run firewall-initialize guard_init ||
             { [[ $app_peers == true ]] && ! diagnostic_run firewall-restore-app-peers guard_app_peers; }; then
             publish_status || :
@@ -301,6 +302,14 @@ maintain() {
 control_action() {
     local command=$1 selection provider diagnostic_region=
     case "$command" in
+        service-list) unit_routes list; return ;;
+        service-set)
+            acquire || return 1
+            guard_init || return 1
+            unit_routes set "$(physical_link || :)" <<< "$request" >/dev/null || return 1
+            sync_service_bridges || return 1
+            jq -c '{unit,mode,region}' <<< "$request"
+            return ;;
         status) status; return ;;
         diagnostics) diagnostic_read "$diagnostic_file"; return ;;
         locations)
@@ -406,6 +415,13 @@ emergency_open() {
 }
 
 case "${1:-}" in
+    routes-boot)
+        acquire || exit 1
+        if [[ ! -e $state/service-routes.json ]]; then
+            direct_commands | unit_routes migrate || exit 1
+        fi
+        unit_routes boot "$(physical_link || :)" >/dev/null || exit 1
+        exit 0 ;;
     app-stop) diagnostic_finish_launch || :; exit 0 ;;
     maintain) diagnostic_run maintenance maintain; exit $? ;;
     emergency-open)
@@ -423,7 +439,7 @@ IFS= read -r -n 32769 -t 7 request || exit 1
 if (( ${#request} > 32768 )); then exit 1; fi
 action=$(jq -er '.action | strings' <<< "$request" 2>/dev/null) || exit 1
 case $action in
-    status|locations|diagnostics|app|app-result|login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set)
+    service-list|service-set|status|locations|diagnostics|app|app-result|login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set)
         diagnostic_action=$action ;;
     *) action=unknown; diagnostic_action=unknown ;;
 esac

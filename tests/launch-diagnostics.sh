@@ -30,6 +30,8 @@ socat() {
     cat >/dev/null
     if [[ $fixture == no-ready ]]; then return 42; fi
     printf 'READY\napp stdout\n'
+    if [[ $fixture == after-ready ]]; then return 42; fi
+    return 0
 }
 call() {
     local job header
@@ -37,6 +39,7 @@ call() {
     IFS= read -r header
     jq -e --arg job "$job" '.job == $job and .id == $job' <<< "$header" >/dev/null || exit 42
     if [[ $fixture == result-missing ]]; then return 1; fi
+    if [[ $fixture == app-exit ]]; then printf '137\n'; return; fi
     printf '0\n'
 }
 
@@ -52,6 +55,7 @@ jq -se --arg job "$job" '
 fixture=result-missing
 if launch_desktop_protected vpn native org.example.App program secret-argument >"$scratch/out"; then exit 1; fi
 job=$(< "$scratch/job")
+missing_job=$job
 rg -q "could not confirm how the application exited.*$job" "$scratch/notice"
 [[ $(< "$scratch/out") == 'app stdout' ]]
 jq -se --arg job "$job" '
@@ -63,6 +67,24 @@ fixture=success
 rm "$scratch/notice"
 launch_desktop_protected vpn native org.example.App program >"$scratch/out"
 [[ ! -e $scratch/notice && $(< "$scratch/out") == 'app stdout' ]]
+
+fixture=app-exit
+if launch_desktop_protected vpn native org.example.App program >"$scratch/out"; then exit 1; fi
+job=$(< "$scratch/job")
+rg -q "application exited with status 137.*$job" "$scratch/notice"
+jq -se --arg job "$job" '
+    map(select(.id == $job) | .stage) == ["app-exit","launch-notified-app-exit"]
+' "$diagnostic_file" >/dev/null
+job=$missing_job
+
+fixture=after-ready
+if launch_desktop_protected vpn native org.example.App program >"$scratch/out"; then exit 1; fi
+job=$(< "$scratch/job")
+rg -q "Communication with Tunwisp ended unexpectedly.*$job" "$scratch/notice"
+jq -se --arg job "$job" '
+    map(select(.id == $job) | .stage) == ["launch-socket-transport","launch-notified-after-ready"]
+' "$diagnostic_file" >/dev/null
+job=$missing_job
 
 source <(sed '/^case "\${1:-}" in/,$d' "$root/lib/service.sh") "$root/lib" example
 run=$scratch

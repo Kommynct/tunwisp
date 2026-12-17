@@ -816,9 +816,13 @@ launch_desktop_protected() (
             diagnostic_failure launch-notified-retry-exhausted "$code"
             notify "The app is still shutting down. Try opening it again when it has closed. (incident $diagnostic_id)"
             ;;
+        APP-EXIT)
+            diagnostic_failure launch-notified-app-exit "$code"
+            notify "The application exited with status $code after network-policy setup. Run tunwisp logs (incident $diagnostic_id)."
+            ;;
         READY)
             diagnostic_failure launch-notified-after-ready "$code"
-            notify "The application or its connection to Tunwisp failed after network-policy setup. Run tunwisp logs (incident $diagnostic_id)."
+            notify "Communication with Tunwisp ended unexpectedly after network-policy setup; the application's exit status is unknown. Run tunwisp logs (incident $diagnostic_id)."
             ;;
         RESULT-UNAVAILABLE)
             diagnostic_failure launch-notified-result-unavailable "$code"

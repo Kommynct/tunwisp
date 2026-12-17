@@ -75,8 +75,12 @@ run_protected() {
         { diagnostic_failure launch-result-unavailable "$?"; return 1; }
     [[ $code =~ ^[0-9]{1,3}$ ]] && (( code <= 255 )) ||
         { diagnostic_failure launch-result-invalid; return 1; }
-    if [[ -n ${launch_error_file:-} ]]; then printf 'READY\n' > "$launch_error_file"; fi
-    if (( code != 0 )); then diagnostic_failure app-exit "$code"; fi
+    if (( code != 0 )); then
+        if [[ -n ${launch_error_file:-} ]]; then printf 'APP-EXIT\n' > "$launch_error_file"; fi
+        diagnostic_failure app-exit "$code"
+    elif [[ -n ${launch_error_file:-} ]]; then
+        printf 'READY\n' > "$launch_error_file"
+    fi
     return "$code"
 }
 

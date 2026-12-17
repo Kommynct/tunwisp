@@ -255,6 +255,7 @@ resolve() {
 [[ $(resolve "$dedicated") == 203.0.113.42 ]]
 ip -n fixture -6 address add 2001:db8::2/64 dev peerlink nodad
 ip -6 address add 2001:db8::1/64 dev uplink nodad
+source "${BASH_SOURCE[0]%/*}/service-bridge.sh"
 for ns in "$direct" "$follow" "$dedicated"; do unreachable "$ns" 2001:db8::2; done
 
 # Keep the guard armed when simulating either unexpected link drop.

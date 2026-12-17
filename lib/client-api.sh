@@ -69,8 +69,8 @@ client_api() {
     fi
     shift 2 || :
     case $action in
-        version|status|locations|logs|app-list) ;;
-        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set|app-set)
+        version|status|locations|logs|app-list|service-list) ;;
+        login|forget|refresh|connect|disconnect|kill-on|kill-off|kill-preview|startup-set|app-set|service-set)
             diagnostic_action=$action
             diagnostic_id=$(< /proc/sys/kernel/random/uuid)
             ;;
@@ -81,6 +81,13 @@ client_api() {
         status:0) response=$(read_status 2>/dev/null) ;;
         locations:0) response=$(read_locations 2>/dev/null) ;;
         logs:0) response=$(read_logs) ;;
+        service-list:0) payload='{"action":"service-list"}' ;;
+        service-set:2|service-set:3)
+            if [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,150}[.]service$ &&
+                  ( $2 == direct || $2 == vpn || $2 == default ) &&
+                  ${3:-host} =~ ^[A-Za-z0-9_-]{1,64}$ && ( $2 == vpn || ${3:-host} == host ) ]]; then
+                payload=$(jq -nc --arg action "$action" --arg unit "$1" --arg mode "$2" --arg region "${3:-host}" '{$action,$unit,$mode,$region}')
+            fi ;;
         app-list:0) response=$(app_catalog_json) ;;
         app-set:2|app-set:3)
             if desktop_id "$1" && [[ $2 == default || $2 == vpn || $2 == direct ]] &&
@@ -160,21 +167,6 @@ frontend_request() {
     fi
 }
 
-watch_status() (
-    local latest previous=unset events watcher
-    [[ -d $view ]] || { printf 'null\n'; return 1; }
-    coproc STATUS_EVENTS { exec inotifywait -q -m -e moved_to --format '%f' "$view"; }
-    watcher=$STATUS_EVENTS_PID
-    exec {events}<&"${STATUS_EVENTS[0]}"
-    trap 'kill "$watcher" 2>/dev/null || :' EXIT
-    trap 'exit 0' HUP INT TERM
-    while :; do
-        latest=null
-        if [[ -S $socket && -s $view/status.json ]]; then latest=$(< "$view/status.json"); fi
-        if [[ $latest != "$previous" ]]; then
-            printf '%s\n' "$latest" || return 1
-            previous=$latest
-        fi
-        IFS= read -r -t 8 -u "$events" || (( $? > 128 )) || return 1
-    done
-)
+watch_status() {
+    python3 "$(dirname "${BASH_SOURCE[0]}")/status-watch.py" "$socket" "$view"
+}
