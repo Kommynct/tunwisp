@@ -810,6 +810,15 @@ launch_desktop_protected() (
         [[ $failure == RETRY && $attempt != 4 ]] || break
         sleep "$attempt"
     done
+    # Keep recorded failures and the caller's status. During system shutdown
+    # the supervisor can disappear before delivering its final result.
+    if [[ $failure == APP-EXIT && $code -lt 128 &&
+          ( $diagnostic_app == walker-vpn-command.* || ${diagnostic_origin:-} == child ) ]]; then
+        return "$code"
+    fi
+    if [[ $(systemctl is-system-running 2>/dev/null || :) == stopping ]]; then
+        return "$code"
+    fi
     case $failure in
         'ERROR '*) diagnostic_failure launch-notified-rejected "$code"; notify "${failure#ERROR } (incident $diagnostic_id)" ;;
         RETRY)
@@ -819,6 +828,7 @@ launch_desktop_protected() (
         APP-EXIT)
             diagnostic_failure launch-notified-app-exit "$code"
             notify "The application exited with status $code after network-policy setup. Run tunwisp logs (incident $diagnostic_id)."
+            return "$code"
             ;;
         READY)
             diagnostic_failure launch-notified-after-ready "$code"
